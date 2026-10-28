@@ -11,17 +11,66 @@ from obs_data import define_local_azimuthal_projection
 from ufuncs import get_amazon_basin_mask
 import geopandas as gpd
 import numpy as np
+from pygam import LinearGAM, s, f
+
 
 az_crs = define_local_azimuthal_projection(recalculate=False)
 AMAZON_BASIN = get_amazon_basin_mask(buffer_km=0)['vector'].to_crs(az_crs)
 N_JOBS_MODELS = 70
-FEATURES = ['LST', 'elevation', 'doy_sin', 'doy_cos', 'day']
+RF_FEATURES = ['LST', 'doy_sin', 'doy_cos', 'day']
 
+
+def fit_gam(df):
+    gdf = df.copy().dropna()
+    gdf = gdf.reset_index()
+
+    gdf = gdf.drop(['datetime', 'geometry'], axis=1).groupby(['station_id', 'doy']).mean()
+    gdf = gdf.reset_index()
+
+    # centre elevation and convert to km
+    ref_elev = gdf['elevation'].median()
+    gdf['elev_c_km'] = (gdf['elevation'] - ref_elev) / 1000.0
+
+    gdf["station_code"] = (
+        gdf["station_id"].astype("category").cat.codes
+    )
+    X = gdf[['doy', 'elev_c_km', 'station_code']].to_numpy()
+    y = gdf['tmax'].to_numpy()
+
+    # Smooth seasonal baseline
+    seasonal = s(
+        0,
+        n_splines=12,
+        basis="cp",
+        edge_knots=[0.5, 365.5],
+        lam=10,
+    )
+
+    # Seasonal lapse rate: elevation × smooth function of DOY
+    seasonal_lapse = s(
+        0,
+        by=1,
+        n_splines=12,
+        basis="cp",
+        edge_knots=[0.5, 365.5],
+        lam=10,
+    )
+
+    # Station effects account for persistent differences
+    # in mean temperature between stations.
+    station_effect = f(2, lam=10)
+
+    gam_seasonal = LinearGAM(
+        seasonal + seasonal_lapse + station_effect,
+        fit_intercept=False,
+    ).fit(X, y)
+
+    return gam_seasonal, ref_elev
 
 def fit_model(train_stations, model_type="rf", parallel=None):
 
-    y_train = train_stations['tmax'].astype(float).values.reshape(-1, 1)
-    X_train = train_stations[['LST', 'elevation', 'doy_sin', 'doy_cos', 'day']].values
+    y_train = train_stations['tmax_resid'].astype(float).values.reshape(-1, 1)
+    X_train = train_stations[RF_FEATURES].values
     coords_train = train_stations[['easting', 'northing']].values
 
 
@@ -68,7 +117,7 @@ def fit_model(train_stations, model_type="rf", parallel=None):
     
     return model
 
-def pickle_fold_results(fold, predictions, model, model_type, sdir, features=FEATURES):
+def pickle_fold_results(fold, predictions, model, model_type, sdir, features=RF_FEATURES):
     spath = os.path.join(GRF_RESULTS_DIR, f'{model_type}/{sdir}/fold_{fold}_results.pkl')
     # ensure path exists
     os.makedirs(os.path.dirname(spath), exist_ok=True)
@@ -84,7 +133,7 @@ def pickle_fold_results(fold, predictions, model, model_type, sdir, features=FEA
     with open(spath, 'wb') as f:
         pkl.dump(results, f)
 
-def test_feature_partial_dependencies(train_stations, model, parallel=None, features=FEATURES):
+def test_feature_partial_dependencies(train_stations, model, parallel=None, features=RF_FEATURES):
 
     station_ids = model.station_ids
     local_observation_indices = model.local_observation_indices
@@ -189,6 +238,71 @@ def test_feature_partial_dependencies(train_stations, model, parallel=None, feat
     return feature_responses
 
 
+def predict_gam_baseline(gam, doy, elevation, ref_elev):
+    """
+    Predict the smooth seasonal climatology plus elevation effect,
+    excluding the station-specific factor effect.
+    """
+    doy = np.asarray(doy)
+    elevation = np.asarray(elevation)
+
+    X = np.column_stack([
+        doy,
+        (elevation - ref_elev) / 1000.0,
+        np.zeros(len(doy)),  # Ignored by the two smooth terms
+    ])
+
+    seasonal = gam.partial_dependence(term=0, X=X)
+    elevation_effect = gam.partial_dependence(term=1, X=X)
+
+    return np.asarray(seasonal + elevation_effect).reshape(-1)
+
+def predict_tmax(
+    df, model, gam, ref_elev, parallel=None
+):
+    pdf = pd.DataFrame(index=df.index, columns=['obs', 'pred'])
+
+    # Predict the GRF residual
+    X_test = df[RF_FEATURES].values
+    coords_test = df[['easting', 'northing']].values
+    
+    resid_pred = np.asarray(
+        model.predict(X_test, coords_test, parallel=parallel)
+    ).reshape(-1)
+
+    # Predict the smooth baseline without station effects
+    baseline_pred = predict_gam_baseline(
+        gam,
+        df['doy'],
+        df['elevation'],
+        ref_elev,
+    )
+
+    # Reconstruct Tmax
+    pdf['obs'] = df['tmax'].to_numpy()
+    pdf['pred'] = baseline_pred + resid_pred
+
+    return pdf
+    
+def fit_gam_and_calculate_residuals(train_stations):
+    """Fit the GAM baseline and calculate Tmax residuals."""
+
+    gam, ref_elev = fit_gam(train_stations)
+
+    baseline = predict_gam_baseline(
+        gam,
+        train_stations['doy'],
+        train_stations['elevation'],
+        ref_elev,
+    )
+
+    train_stations = train_stations.copy()
+    train_stations['tmax_resid'] = (
+        train_stations['tmax'].to_numpy() - baseline
+    )
+
+    return train_stations, gam, ref_elev
+
 def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None):
     coord_df = rfd.groupby('station_id')['geometry'].first()
     stations_in_basin = coord_df[coord_df.geometry.within(AMAZON_BASIN.geometry.iloc[0])].index
@@ -207,23 +321,29 @@ def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None):
         train_stations = pd.concat([basin_train, stations_out_basin])
         print(f"Fold {fold + 1}/{n_splits}: test station {unique_basin_ids[test_idx][0]} ({len(test_stations):,} obs), {len(train_stations):,} training obs...", flush=True)
         predictions = pd.DataFrame(index=test_stations.index, columns=['obs', 'pred'])  
+        
+        # fit the seasonal gam and get the seasonal lapse rate for this fold
+        train_stations, gam, ref_elev = fit_gam_and_calculate_residuals(train_stations)
 
 
-        model = fit_model(train_stations, model_type=model_type, parallel=parallel)
+        model = fit_model(
+            train_stations,
+            model_type=model_type,
+            parallel=parallel,
+        )
 
-        coords_test = test_stations[['easting', 'northing']].values
-        X_test = test_stations[FEATURES].values
-        y_test = test_stations['tmax'].astype(float).values.reshape(-1, 1)
-
-        predictions.loc[test_stations.index, 'obs'] = y_test.flatten()
-        model_predictions = model.predict(X_test, coords_test, parallel=parallel)
-        predictions.loc[test_stations.index, 'pred'] = model_predictions
-
-        rmse = np.sqrt(np.mean((model_predictions - y_test.flatten())**2))
-        r2 = 1 - np.sum((model_predictions - y_test.flatten())**2) / np.sum((y_test.flatten() - np.mean(y_test.flatten()))**2)
+        predictions = predict_tmax(
+            test_stations, model, gam, ref_elev, parallel=parallel
+        )
+        
+        rmse = np.sqrt(np.mean((predictions['obs'] - predictions['pred']) ** 2))
+        ss_res = np.sum((predictions['obs'] - predictions['pred']) ** 2)
+        ss_tot = np.sum((predictions['obs'] - np.mean(predictions['obs'])) ** 2)
+        r2 = 1 - (ss_res / ss_tot)
         print(f"Fold {fold + 1}/{n_splits}: RMSE = {rmse:.4f}, R2 = {r2:.4f}", flush=True)
 
         pickle_fold_results(fold, predictions, model, model_type=model_type, sdir=sdir)
+        
 
 def add_aux_time_features(rfd):
     datetimes = rfd.index.get_level_values('datetime')
@@ -252,10 +372,12 @@ def fit_evaluate_grf(df, sdir, model_type="rf"):
         print("Cross-validation complete; fitting final model on all stations...")
 
         # train final model on all data
+        rfd, gam, ref_elev = fit_gam_and_calculate_residuals(rfd)
         final_model = fit_model(rfd, model_type=model_type, parallel=parallel)
         feature_responses = test_feature_partial_dependencies(rfd, final_model, parallel)
 
-    final_model_results = {'model': final_model, 'feature_responses': feature_responses}
+    final_model_results = {'model': final_model, 'feature_responses': feature_responses,
+                           'gam': gam, 'ref_elev': ref_elev, 'features': RF_FEATURES}
     spath = os.path.join(GRF_RESULTS_DIR, f'{model_type}/{sdir}/grf_final_model.pkl')
     # ensure path exists
     os.makedirs(os.path.dirname(spath), exist_ok=True)
@@ -276,250 +398,8 @@ if __name__ == '__main__':
         lst_correlation_threshold=-np.inf,
         elevation_threshold=np.inf
     )
-    fit_evaluate_grf(df, sdir='all_elev', model_type="xgb")
-
-
-# #%% try out a gwr model for elevation only
-# # import random forest regressor
-# from mgwr.sel_bw import Sel_BW
-# from mgwr.gwr import GWR
-
-# rfd = df.copy().dropna(subset=['tmax', 'LST', 'elevation', 'easting', 'northing'])
-# sdf = rfd.groupby(rfd.station_id).mean()
+    fit_evaluate_grf(df, sdir='gam_noelev', model_type="rf")
 
 
 
 
-# y = sdf['tmax'].astype(float).values.reshape(-1, 1)
-# coords = sdf[['easting', 'northing']].values
-# X = np.column_stack([
-#     sdf['elevation'].values,
-# ])
-
-# # Select an adaptive bandwidth.
-# selector = Sel_BW(
-#     coords,
-#     y,
-#     X,
-#     kernel="bisquare",
-#     fixed=False,
-# )
-
-# bw = selector.search(
-#     search_method="golden_section",
-#     criterion="AICc",
-#     max_iter=20,
-#     tol=1e-5,
-#     bw_min=30, bw_max=60,
-#     verbose=True
-# )
-
-# gwr_model = GWR(
-#     coords,
-#     y,
-#     X,
-#     bw,
-#     kernel="bisquare",
-#     fixed=False,
-# )
-
-#%% try out a gam
-from pygam import LinearGAM, s, te
-
-df = get_climatologically_valid_data(
-        climatology_score_threshold=CLIMATOLOGY_SCORE_THRESHOLD,
-        lst_correlation_threshold=-np.inf,
-        elevation_threshold=np.inf
-    )
-
-#%%
-gdf = add_aux_time_features(df.copy())
-gdf = gdf.dropna(subset=['tmax', 'LST', 'elevation', 'easting', 'northing'])
-gdf = gdf[['easting', 'northing', 'doy', 'elevation', 'tmax', 'station_id']].groupby([gdf.doy, gdf.station_id]).mean()
-gdf = gdf.reset_index()
-
-gdf['elevation_centered_km'] = (gdf['elevation'] - gdf['elevation'].median()) / 1000
-
-X = gdf[['easting', 'northing', 'doy', 'elevation_centered_km']].to_numpy()
-y = gdf['tmax'].to_numpy()
-
-
-# Features: x, y, doy, elevation_centered
-# Smooth background temperature field f(x, y, doy)
-background = te(
-    s(0, n_splines=6),
-    s(1, n_splines=6),
-    s(
-        2,
-        n_splines=8,
-        basis="cp",
-        edge_knots=[0.5, 365.5],
-    ),
-    lam=10,
-)
-
-# Smooth, spatially and seasonally varying elevation coefficient:
-# elev_c_km * beta(x, y, doy)
-lapse_rate = te(
-    s(0, n_splines=6),
-    s(1, n_splines=6),
-    s(
-        2,
-        n_splines=8,
-        basis="cp",
-        edge_knots=[0.5, 365.5],
-    ),
-    by=3,
-    lam=10,
-)
-
-gam = LinearGAM(
-    background + lapse_rate,
-    max_iter=200,
-    verbose=True,
-)
-
-#%%
-gam.fit(X, y)
-
-#%%
-
-import numpy as np
-import matplotlib.pyplot as plt
-
-# Example: evaluate at training stations for four seasons.
-# x and y must be arrays of projected station coordinates.
-x = gdf["easting"].to_numpy()
-y_coord = gdf["northing"].to_numpy()
-
-fig, axes = plt.subplots(2, 2, figsize=(12, 9), constrained_layout=True)
-
-for ax, doy in zip(axes.flat, [30, 120, 210, 300]):
-    n = len(x)
-
-    X0 = np.column_stack([
-        x,
-        y_coord,
-        np.full(n, doy),
-        np.zeros(n),   # reference elevation
-    ])
-
-    X1 = X0.copy()
-    X1[:, 3] = 1.0    # 1 km above reference elevation
-
-    lapse_rate = gam.predict(X1) - gam.predict(X0)
-
-    sc = ax.scatter(
-        x, y_coord,
-        c=lapse_rate,
-        s=12,
-        cmap="coolwarm",
-        vmin=np.percentile(lapse_rate, 5),
-        vmax=np.percentile(lapse_rate, 95),
-    )
-    ax.set_title(f"DOY {doy}")
-    ax.set_xlabel("Projected x (km)")
-    ax.set_ylabel("Projected y (km)")
-
-fig.colorbar(
-    sc, ax=axes,
-    label="Estimated lapse rate (°C/km)",
-    shrink=0.8,
-)
-plt.show()
-
-#%%
-from pygam import LinearGAM, s, f
-
-gdf["station_code"] = (
-    gdf["station_id"].astype("category").cat.codes
-)
-X = gdf[['doy', 'elevation_centered_km', 'station_code']].to_numpy()
-y = gdf['tmax'].to_numpy()
-
-# Smooth seasonal baseline
-seasonal = s(
-    0,
-    n_splines=12,
-    basis="cp",
-    edge_knots=[0.5, 365.5],
-    lam=10,
-)
-
-# Seasonal lapse rate: elevation × smooth function of DOY
-seasonal_lapse = s(
-    0,
-    by=1,
-    n_splines=12,
-    basis="cp",
-    edge_knots=[0.5, 365.5],
-    lam=10,
-)
-
-# Station effects account for persistent differences
-# in mean temperature between stations.
-station_effect = f(2, lam=10)
-
-gam_seasonal = LinearGAM(
-    seasonal + seasonal_lapse + station_effect,
-    fit_intercept=False,
-).fit(X, y)
-
-print(gam_seasonal.statistics_["GCV"])
-print(gam_seasonal.statistics_["pseudo_r2"])
-
-#%%
-
-def seasonal_lapse_rate(gam, doys):
-    """Return the basin-wide lapse rate in °C/km."""
-    doys = np.asarray(doys)
-
-    # Use the same station category in both predictions.
-    # Its contribution cancels when we take the difference.
-    station_code = np.zeros(len(doys))
-
-    X0 = np.column_stack([
-        doys,
-        np.zeros(len(doys)),  # reference elevation
-        station_code,
-    ])
-
-    X1 = X0.copy()
-    X1[:, 1] = 1.0  # 1 km above reference elevation
-
-    return gam.predict(X1) - gam.predict(X0)
-
-
-# Smooth annual curve
-doys = np.arange(1, 366)
-beta = seasonal_lapse_rate(gam_seasonal, doys)
-
-# Selected days
-selected_doys = np.array([30, 120, 210, 300])
-selected_beta = seasonal_lapse_rate(
-    gam_seasonal, selected_doys
-)
-
-fig, ax = plt.subplots(figsize=(10, 5))
-
-ax.plot(doys, beta, label="Seasonal lapse rate")
-ax.scatter(selected_doys, selected_beta, zorder=3)
-
-for doy, value in zip(selected_doys, selected_beta):
-    ax.annotate(
-        f"DOY {doy}: {value:.2f}",
-        (doy, value),
-        xytext=(5, 8),
-        textcoords="offset points",
-    )
-
-ax.axhline(0, color="black", linewidth=0.8)
-ax.set(
-    xlabel="Day of year",
-    ylabel="Estimated lapse rate (°C/km)",
-    title="Basin-wide seasonal Tmax lapse rate",
-    xlim=(1, 365),
-)
-ax.grid(alpha=0.25)
-ax.legend()
-plt.show()
