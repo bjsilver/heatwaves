@@ -8,7 +8,9 @@ from constants import (
     DOY_POOL_WINDOW,
     CLIMATOLOGY_SCORE_THRESHOLD,
     LST_CORRELATION_THRESHOLD,
-    ELEVATION_THRESHOLD
+    ELEVATION_THRESHOLD,
+    ERA5_PATH,
+    YEAR_RANGE
 )
 import numpy as np
 import pandas as pd
@@ -23,27 +25,26 @@ from obs_data import get_harmonised_data
 
 
 
-def interpolate_lst_to_stations(mdf):
-
+def interpolate_to_stations(mdf, data, output_path, chunk=None):
     station = xr.DataArray(mdf['station_id'].values, dims='station')
     lat = xr.DataArray(mdf['lat'].values, dims='station', coords={'station': station})
     lon = xr.DataArray(mdf['lon'].values, dims='station', coords={'station': station})
 
-    lst = xr.open_zarr(LST_DIR+'regridded_rechunked.zarr')['LST'] / 10
+    interpolated = data.interp(lon=lon, lat=lat, method='linear')
+    if chunk is not None:
+        interpolated = interpolated.chunk(chunk)
+    interpolated.to_zarr(output_path, mode='w')
+    return interpolated
 
-    lst_interped = lst.interp(lon=lon, lat=lat, method='linear')
-    lst_interped = lst_interped.chunk({'station': -1, 'time': -1})
-    lst_interped.to_zarr(LST_DIR+f'interped/lst_interped_obs.zarr', mode='w')
-
-def intepolate_elevation_to_stations(mdf):
-
-    station = xr.DataArray(mdf['station_id'].values, dims='station')
-    lat = xr.DataArray(mdf['lat'].values, dims='station', coords={'station': station})
-    lon = xr.DataArray(mdf['lon'].values, dims='station', coords={'station': station})
-
-    elev = xr.open_dataset(os.path.join(STORAGE_DIR, '../' 'elevation/orig_resolution_regridded', 'elevation_regridded.nc'))['elevation']
-    elev_interped = elev.interp(lon=lon, lat=lat, method='linear')
-    elev_interped.to_zarr(STORAGE_DIR+'elevation/elev_interped_obs.zarr', mode='w')
+def load_era5():
+    era5_paths = [f'{ERA5_PATH}era5_land_t2m_dailymax_{year}.nc' for year in YEAR_RANGE]
+    era5 = xr.open_mfdataset(era5_paths, combine='by_coords', parallel=True)['t2m']
+    era5 = era5.rename({'longitude': 'lon', 'latitude': 'lat', 'valid_time': 'time'})
+    # drop leapdays and replace with cftime index
+    era5 = era5.sel(time=~((era5['time.month'] == 2) & (era5['time.day'] == 29)))
+    era5 = era5.assign_coords(time=xr.date_range(start=DATE_SLICE.start, end=DATE_SLICE.stop,
+                                                freq='D', calendar='noleap'))
+    return era5
 
 def intepolate_data_to_stations(mdf, recompute=False):
 
@@ -51,12 +52,29 @@ def intepolate_data_to_stations(mdf, recompute=False):
 
         with local_cluster(n_workers=16, threads_per_worker=16, memory_limit='50GB',
                         suppress_dask_warnings=False) as cluster:
-            
-            interpolate_lst_to_stations(mdf)
-            intepolate_elevation_to_stations(mdf)
+
+            lst = xr.open_zarr(LST_DIR+'regridded_rechunked.zarr')['LST'] / 10
+            interpolate_to_stations(
+                mdf,
+                lst,
+                LST_DIR+'interped/lst_interped_obs.zarr',
+                chunk={'station': -1, 'time': -1},
+            )
+
+            elev = xr.open_dataset(
+                os.path.join(STORAGE_DIR, '../' 'elevation/orig_resolution_regridded', 'elevation_regridded.nc')
+            )['elevation']
+            interpolate_to_stations(mdf, elev, STORAGE_DIR+'elevation/elev_interped_obs.zarr')
+
+            era5 = load_era5()
+            interpolate_to_stations(
+                mdf,
+                era5,
+                STORAGE_DIR+'regridded/era5_t2m_dailymax_interped_obs.zarr',
+                chunk={'station': -1, 'time': -1},
+            )
     else:
         print("Skipping interpolation of LST and elevation to stations. Set recompute=True to force recomputation.")
-
 
 
 
@@ -85,6 +103,7 @@ def get_interpolated_data(recompute=False):
 
     lst = xr.open_zarr(LST_DIR+'interped/lst_interped_obs.zarr')['LST']
     elev = xr.open_zarr(STORAGE_DIR+'elevation/elev_interped_obs.zarr')['elevation']
+
 
     ds = xr.merge([lst, elev], compat='no_conflicts', join='override')
     ds = ds.rename({'station': 'station_id'})

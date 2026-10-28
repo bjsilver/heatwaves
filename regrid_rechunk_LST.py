@@ -120,9 +120,6 @@ def get_regridder(lons, lats):
 
 
 
-
-#%%
-
 def get_worker_regridder(lons, lats):
     global _WORKER_REGRIDDER
 

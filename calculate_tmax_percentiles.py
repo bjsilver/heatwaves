@@ -11,14 +11,16 @@ import dask.array as da_lazy
 from pathlib import Path
 from dask.diagnostics import ProgressBar
 from dask.distributed import Client, LocalCluster
-from constants import TMAX_RECHUNKED_FILE
+from constants import TMAX_RECHUNKED_FILE, GRF_TMAX_PATH
 from ufuncs import local_cluster
 
 # --- CONFIGURATION ---
 PERCENTILES_DIR = '/uolstore/Research/b/b0256/Users/earbsi/heatwaves/percentiles/'
-OUT_ZARR = os.path.join(PERCENTILES_DIR, 'zz_tmax_95pc.zarr')
 PAD = 7
 PERCENTILE = 0.95
+SOURCE = 'grf' # or grf
+OUT_ZARR = os.path.join(PERCENTILES_DIR, f'{SOURCE}_tmax_95pc.zarr')
+
 
 USE_LOCAL_CLUSTER = True
 N_WORKERS = 32
@@ -73,18 +75,21 @@ def quantile_over_window_view_skipna(win_view, q):
 
 # --- HELPER FUNCTIONS ---
 
-def load_tmax_da():
-    print(f"Opening input Zarr: {TMAX_RECHUNKED_FILE}")
+def load_tmax_da(source='zz'):
+    
     # Use consolidated=False to support stores without .zmetadata.
-    ds = xr.open_zarr(TMAX_RECHUNKED_FILE, chunks={}, consolidated=False)
-    da = ds['Ta_TMAX']
+    if source == 'zz':
+        ds = xr.open_zarr(TMAX_RECHUNKED_FILE, chunks={}, consolidated=False)
+        da = ds['Ta_TMAX'] / 10.0  # convert from tenths of degrees C to degrees C
+    elif source == 'grf':
+        ds = xr.open_zarr(GRF_TMAX_PATH, chunks={}, consolidated=False)
+        da = ds['tmax']
     # check if zz time has duplicates
     if len(da.time) != len(np.unique(da.time)):
         print("Warning: Duplicate time entries found in zz dataset. Removing duplicates.")
         da = da.drop_duplicates('time')
     # replace -9999 with NaN
     da = da.where(da != -9999, np.nan)
-    da.attrs['units'] = 'tenths of degC'
 
     return da
 
@@ -169,8 +174,7 @@ def save_percentiles(p95_da, out_path=OUT_ZARR):
     ds_out = ds_out.chunk({'doy': -1, 'lat': 250, 'lon': 250})
     print(f'Writing output to {out_path}...')
     with ProgressBar():
-        ds_out.to_zarr(out_path, mode='w', consolidated=True,
-                       zarr_format=2)
+        ds_out.to_zarr(out_path, mode='w', consolidated=True)
 
 
 #%%
@@ -178,7 +182,7 @@ if __name__ == "__main__":
     with local_cluster(processes=False, n_workers=1, memory_limit='600GB',
                        threads_per_worker=10) as cluster:
         print('Starting processing...')
-        tmax = load_tmax_da()
+        tmax = load_tmax_da(source=SOURCE)
         p95 = compute_percentiles_dask(tmax)
         save_percentiles(p95, OUT_ZARR)
         print('Processing Complete.')

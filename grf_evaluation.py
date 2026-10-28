@@ -419,54 +419,110 @@ def plot_feature_importance_maps(results):
     fig.savefig(figpath + 'grf_feature_importance_maps.png', dpi=300, bbox_inches='tight')
 
 
-def plot_feature_response(sdir, model_type="rf"):
+def plot_feature_response(sdir, final_model_results, model_type="rf"):
     global figpath
     figpath = os.path.join(FIGDIR, 'grf_evaluation', model_type, sdir) + '/'
     os.makedirs(figpath, exist_ok=True)
 
-    final_model_results = retrieve_final_model_results(sdir=sdir, model_type=model_type)
 
 
     feature_responses = final_model_results['feature_responses']
+    features = final_model_results['features']
+    if 'doy_sin' in features and 'doy_cos' in features:
+        features.remove('doy_sin')
+        features.remove('doy_cos')
+        features.append('doy')
 
-    fig = plt.figure(figsize=(16, 12))
-    axes = fig.subplots(2, 2)
+    if len(features) == 4:
+        fig = plt.figure(figsize=(12, 8))
+        axes = fig.subplots(2, 2)
+    elif len(features) == 3:
+        fig = plt.figure(figsize=(12, 4))
+        axes = fig.subplots(1, 3)
 
     pretty_features = {'LST': 'land surface temperature', 'elevation': 'elevation',
                         'doy': 'day of year', 'day': 'day'}
 
-    ymin = round(min([feature_responses[f]['prediction'].quantile(0.01).min() for f in ['LST', 'elevation', 'day', 'doy']]))
-    ymax = round(max([feature_responses[f]['prediction'].quantile(0.99).max() for f in ['LST', 'elevation', 'day', 'doy']]))
-    for i, feature in enumerate(['LST', 'elevation', 'day', 'doy']):
+    ymin = round(min([feature_responses[f]['prediction'].quantile(0.01).min() for f in features]))
+    ymax = round(max([feature_responses[f]['prediction'].quantile(0.99).max() for f in features]))
+    for i, feature in enumerate(features):
         ax = axes.flatten()[i]
 
-        fdf = feature_responses[feature].sort_index().astype(float)
-        x = fdf.reset_index()[feature]
-        y = fdf['prediction'].reset_index()['prediction'].squeeze()
+        fdf = feature_responses[feature]
+        stations = fdf.station_id.unique()
 
-        # split into n intervals of equal number of samples, and plot the mean and std of each interval
-        n_intervals = 15
-        intervals = pd.cut(x, bins=n_intervals)
+        n_intervals = len(fdf.loc[fdf.station_id ==    stations[0]].dropna())
+        n_columns = len(stations)
+        # initialise numpy arrays to store xs and ys 
 
-        y_mean = y.groupby(intervals).median()
-        y_upper = y.groupby(intervals).quantile(0.75)
-        y_lower = y.groupby(intervals).quantile(0.25)
-        x_mean = x.groupby(intervals).median()
+        xs = np.empty((n_columns, n_intervals))
+        ys = np.empty((n_columns, n_intervals))
+        for i, column in enumerate(stations):
+            c = fdf.loc[fdf['station_id'] == column, 'prediction'].dropna()
+            x = c.index.values
+            y = c.values
+            c.plot(ax=ax, alpha=0.3, color='grey', lw=1)
 
-        ax.plot(x_mean, y_mean, color='blue', lw=2)
-        ax.fill_between(x_mean, y_lower, y_upper, color='blue', alpha=0.3)
-        ax.set_ylim(ymin, ymax)
+            xs[i] = x
+            ys[i] = y
 
-        # set x label and title
-        ax.set_xlabel(pretty_features.get(feature, feature))
-        ax.set_title(f'Partial dependence of {pretty_features.get(feature, feature)} on predicted Tmax')
-
-        # grid and background
+        mean_x = np.nanmean(xs, axis=0)
+        mean_y = np.nanmean(ys, axis=0)
+        ax.plot(mean_x, mean_y, color='orange', lw=2, label=f'MGRF mean response')
+        ax.set_title(f'Feature response for {pretty_features[feature]}')
+        ax.set_xlabel(f'{pretty_features[feature]}')
+        ax.set_ylabel('Predicted Tmax (°C)')
         ax.grid(alpha=0.3)
-
+        
+  
     fig.savefig(figpath + f'grf_feature_response_{model_type}.png', dpi=300, bbox_inches='tight')
 
-#%%
+
+def elev_bands_evalution(df, sname):
+
+    elev = xr.open_zarr(STORAGE_DIR+'elevation/elev_interped_obs.zarr')['elevation'].compute()
+    # get elevation percentile bounds
+    elev_bounds = elev.quantile(np.arange(0, 1.1, 0.1)).values
+    bound_stations = [elev.loc[(elev >= elev_bounds[i]) & (elev < elev_bounds[i+1])].station.values for i in range(len(elev_bounds)-1)]
+
+
+
+    def _elev_bands_evalution(df):
+        # make range index
+        met_res = pd.DataFrame(columns=['rmse', 'mae', 'r2', 'nmb'])
+        for stations in bound_stations:
+            
+            df_band = df.loc[df.index.get_level_values('station_id').isin(stations)]
+            elev_median = elev.loc[{'station':stations}].median().item()
+            rmse, mae, r2, nmb = calc_evaluation_metrics(df_band['obs'], df_band[model])
+
+            met_res.loc[elev_median] = [rmse, mae, r2, nmb]
+        return met_res
+
+    pdf = {}
+    for model in ['pred', 'tmax_pred_zz']:
+        pdf[model] = _elev_bands_evalution(df)
+
+    fig, axes = plt.subplots(2, 2, figsize=(12, 10))
+    for i, metric in enumerate(['rmse', 'mae', 'r2', 'nmb']):
+        ax = axes.flatten()[i]
+        for model_name, model in zip(['grf', 'zz'], ['pred', 'tmax_pred_zz']):
+            x, y = pdf[model].index, pdf[model][metric]
+            ax.plot(x, y, label=pretty_model[model_name], marker='o', lw=2,
+                    ls='')
+        # plot line between pairs of model points for each elevation decile
+        for j in range(len(pdf[model])):
+            ax.plot([pdf['pred'].index[j], pdf['tmax_pred_zz'].index[j]], 
+                    [pdf['pred'][metric].iloc[j], pdf['tmax_pred_zz'][metric].iloc[j]], 
+                    color='grey', alpha=0.5, lw=1)
+        ax.set_title(f'{metric.upper()} by elevation decile')
+        ax.legend()
+        ax.grid(alpha=0.3)
+        ax.set_xlabel('Median elevation of decile (m)')
+        ax.set_ylabel(metric.upper())
+    fig.subplots_adjust(hspace=0.3)
+    fig.savefig(figpath + f'grf_elev_bands_evaluation_{sname}.png', dpi=300, bbox_inches='tight')
+
 
 def evaluate_grf(sdir, model_type="rf"):
 
@@ -489,11 +545,14 @@ def evaluate_grf(sdir, model_type="rf"):
     plot_eval_metrics_maps(df, meta, mean_df)
     seasonal_evaluation_plot(df)
     trend_evaluation_plot(df)
+    elev_bands_evalution(df, sname='daily')
+    elev_bands_evalution(mean_df, sname='annual')
 
-    final_model_results = retrieve_final_model_results(sdir='climvalid_obs', model_type=model_type)
+    final_model_results = retrieve_final_model_results(sdir=sdir, model_type=model_type)
     plot_feature_importance_maps(final_model_results)
+    plot_feature_response(sdir=sdir, final_model_results=final_model_results, model_type=model_type)
+
 
 #%% 
 if __name__ == "__main__":
-    evaluate_grf(sdir='all_elev', model_type='rf')
-
+    evaluate_grf(sdir='gam', model_type='rf')

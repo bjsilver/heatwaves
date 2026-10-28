@@ -12,8 +12,10 @@ import matplotlib.pyplot as plt
 from functools import lru_cache
 from ufuncs_plot import _add_gridlines
 
-PCT_PATH = os.path.join(STORAGE_DIR, 'percentiles', 'zz_tmax_95pc.zarr')
-OUT_PATH = os.path.join(STORAGE_DIR, 'percentiles', 'zz_tmax_95pc_gapfilled.zarr')
+
+SOURCE = 'grf' # or 'zz'
+PCT_PATH = os.path.join(STORAGE_DIR, 'percentiles', f'{SOURCE}_tmax_95pc.zarr')
+OUT_PATH = os.path.join(STORAGE_DIR, 'percentiles', f'{SOURCE}_tmax_95pc_gapfilled.zarr')
 HANSEN_PATH = os.path.join(HANSEN_DIR, 'hansen_tc_2000_2024_rechunked.zarr')
 LOSS_THRESHOLD = 10
 SPATIAL_DIMS = ('lat', 'lon')
@@ -28,8 +30,9 @@ WORKER_MEMORY_LIMIT = '400GB'
 DOY_BATCH_SIZE = 30
 
 
-def load_data(area_slicer=None):
+def load_data(area_slicer=None, source='zz'):
     pct = xr.open_zarr(PCT_PATH, consolidated=True)['Ta_TMAX_p95']
+  
 
     reduce_dims = [dim for dim in pct.dims if dim not in SPATIAL_DIMS]
     if reduce_dims:
@@ -253,7 +256,7 @@ def _build_lookup_from_static_masks(pct_ok, mask, k=8, power=2.0,
 
 def main():
 
-    pct, mask, loss = load_data()
+    pct, mask, loss = load_data(source=SOURCE)
 
     # get the cells where all-time loss is less than Threshold %
     ok = loss.max('time') < LOSS_THRESHOLD
@@ -395,37 +398,37 @@ if __name__ == '__main__':
 # #%%%
 
 
-# # def plot_gapfill_example():
-# WLAT = -65
-# slicer = {'lat': slice(-10.5, -9.5), 'lon': slice(WLAT, WLAT+1)}
+def plot_gapfill_example():
+    WLAT = -65
+    slicer = {'lat': slice(-10.5, -9.5), 'lon': slice(WLAT, WLAT+1)}
 
-# pct, mask, loss = load_data()
-# pct = pct / 10.0
-# ok = loss.max('time') < LOSS_THRESHOLD
-# pct_ok = pct.where(ok)
-# out_ds = xr.open_zarr(OUT_PATH, consolidated=False) / 10.0
+    pct, mask, loss = load_data()
+    pct = pct / 10.0
+    ok = loss.max('time') < LOSS_THRESHOLD
+    pct_ok = pct.where(ok)
+    out_ds = xr.open_zarr(OUT_PATH, consolidated=False)
 
-# fig, axes = plt.subplots(2, 2, figsize=(12, 12), subplot_kw={'projection': ccrs.PlateCarree()})
-# # plot the loss
-# axes[0, 0].set_title('Max Loss < 10%')
-# loss.loc[slicer].max('time').plot.imshow(ax=axes[0, 0], cmap='Reds', vmin=0, vmax=100,
-#                                         cbar_kwargs={'label': 'Loss (%)', 'orientation': 'horizontal',
-#                                                     'shrink':.5, 'pad':0.05})
-# pct.loc[slicer].mean('doy').plot.imshow(ax=axes[0, 1], cmap='magma', vmin=34, vmax=36,
-#                                     cbar_kwargs={'label': 'Tmax 95th Percentile (°C)', 'orientation': 'horizontal',
-#                                                     'shrink':.5, 'pad':0.05})
-# pct.loc[slicer].where(ok).mean('doy').plot.imshow(ax=axes[1, 0], cmap='magma', vmin=34, vmax=36,
-#                                     cbar_kwargs={'label': 'Tmax 95th Percentile (°C)', 'orientation': 'horizontal',
-#                                                     'shrink':.5, 'pad':0.05})
-# (xr.where(mask, np.nan, 1)).loc[slicer].plot.imshow(ax=axes[1,0], cmap='viridis', alpha=0.5, add_colorbar=False)
+    fig, axes = plt.subplots(2, 2, figsize=(12, 12), subplot_kw={'projection': ccrs.PlateCarree()})
+    # plot the loss
+    axes[0, 0].set_title('Max Loss < 10%')
+    loss.loc[slicer].max('time').plot.imshow(ax=axes[0, 0], cmap='Reds', vmin=0, vmax=100,
+                                            cbar_kwargs={'label': 'Loss (%)', 'orientation': 'horizontal',
+                                                        'shrink':.5, 'pad':0.05})
+    pct.loc[slicer].mean('doy').plot.imshow(ax=axes[0, 1], cmap='magma', vmin=34, vmax=36,
+                                        cbar_kwargs={'label': 'Tmax 95th Percentile (°C)', 'orientation': 'horizontal',
+                                                        'shrink':.5, 'pad':0.05})
+    pct.loc[slicer].where(ok).mean('doy').plot.imshow(ax=axes[1, 0], cmap='magma', vmin=34, vmax=36,
+                                        cbar_kwargs={'label': 'Tmax 95th Percentile (°C)', 'orientation': 'horizontal',
+                                                        'shrink':.5, 'pad':0.05})
+    (xr.where(mask, np.nan, 1)).loc[slicer].plot.imshow(ax=axes[1,0], cmap='viridis', alpha=0.5, add_colorbar=False)
 
-# out_ds['Ta_TMAX_p95'].loc[slicer].mean('doy').plot.imshow(ax=axes[1, 1], cmap='magma', vmin=34, vmax=36,
-#                                     cbar_kwargs={'label': 'Tmax 95th Percentile (°C)', 'orientation': 'horizontal',
-#                                                     'shrink':.5, 'pad':0.05})
+    out_ds['Ta_TMAX_p95'].loc[slicer].mean('doy').plot.imshow(ax=axes[1, 1], cmap='magma', vmin=34, vmax=36,
+                                        cbar_kwargs={'label': 'Tmax 95th Percentile (°C)', 'orientation': 'horizontal',
+                                                        'shrink':.5, 'pad':0.05})
 
-# plt.tight_layout()
+    plt.tight_layout()
 
-# # plot_gapfill_example()
+plot_gapfill_example()
 
-# #%%
+#%%
 

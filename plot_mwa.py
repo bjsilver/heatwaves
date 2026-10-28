@@ -5,6 +5,7 @@ from glob import glob
 import cartopy.crs as ccrs
 from matplotlib import cm
 import matplotlib.pyplot as plt
+from meteostat import daily
 import numpy as np
 import pandas as pd
 import pyarrow
@@ -37,6 +38,8 @@ pretty = {
     'absthresh_heatwaves': 'absolute threshold heatwaves',
     'warmest_days': 'temperature of warmest days',
     'lst': 'LST',
+    'tmax_grf': 'daily maximum temperature (GRF)',
+    'heatwaves_grf_gapfilled': 'gap-filled heatwaves (GRF)',
 }
 
 units = {
@@ -48,6 +51,8 @@ units = {
     'absthresh_heatwaves': 'days/year',
     'warmest_days': '°C',
     'lst': '°C',
+    'tmax_grf': '°C',
+    'heatwaves_grf_gapfilled': 'days/year',
 }
 
 
@@ -186,7 +191,7 @@ def load_mwa_results_file_paired(sname, ind_var_name, aggregation):
 
 @lru_cache(maxsize=128)
 def load_and_cache_all_coarsens(dep_var_name, ind_var_name, aggregation,
-                reset_caches=None):
+                reset_caches=None, years=None):
     """compute all dfs for all coarsen factors and cache them to parquet
        if the cache already exists then load from cache instead of recomputing"""
 
@@ -216,10 +221,17 @@ def load_and_cache_all_coarsens(dep_var_name, ind_var_name, aggregation,
             os.makedirs(cache_dir, exist_ok=True)
             df.reset_index().to_parquet(cache_file, engine='pyarrow', index=False)
         
+
         if isinstance(df.index, pd.MultiIndex):
             df = df.reset_index()
         coarsen_dfs[coarsen_factor] = df
 
+
+    if years is not None:
+        for coarsen_factor in coarsen_dfs:
+            df = coarsen_dfs[coarsen_factor].astype(float)
+            df = df[df[time_dim].isin(years)]
+            coarsen_dfs[coarsen_factor] = df
     return coarsen_dfs
 
 
@@ -504,7 +516,7 @@ def plot_map_results(
     )
     ax.coastlines()
     ctx.add_basemap(ax, crs=ccrs.PlateCarree(), 
-                    source=CARTO_POSITRON, alpha=0.5)
+                    source=ctx.providers.Esri.WorldGrayCanvas, alpha=1)
     # add colorbar
     cbar = plt.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation='vertical',
                         shrink=0.5 )
@@ -710,6 +722,7 @@ def plot_trend_results(
 
 
 def load_binned_results(
+    paired_dfs,
     dep_var_name,
     ind_var_name,
     aggregation,
@@ -721,12 +734,6 @@ def load_binned_results(
 ):
     base_sname = f'{dep_var_name}_{aggregation}_vs_{ind_var_name}'
 
-    paired_dfs = load_and_cache_all_coarsens(
-        dep_var_name=dep_var_name,
-        ind_var_name=ind_var_name,
-        aggregation=aggregation,
-        reset_caches=reset_caches,
-    )
 
     time_dim = 'year' if aggregation != 'daily' else 'time'
     bins = IND_VAR_BINS[ind_var_name]
@@ -1030,9 +1037,11 @@ def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
         ind_var_name=ind_var_name,
         aggregation=aggregation,
         reset_caches=reset_caches,
+        years=years
     )
 
     sname, dfs = load_binned_results(
+            paired_dfs=paired_dfs,
             dep_var_name=dep_var_name,
             ind_var_name=ind_var_name,
             aggregation=aggregation,
@@ -1111,6 +1120,7 @@ def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
         years=years,
         coarsen_factor=None
     )
+    
 
     plot_hexbin_results(
         ind_var_name=ind_var_name,
@@ -1122,22 +1132,21 @@ def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
         years=years,
         area_slice=area_slice,
         normalize_by_ind_diff=True,
-        gridsize=25,
+        gridsize=15,
         cmap='viridis',
-        reduce_C_function=np.median,
+        reduce_C_function=np.mean,
         mincnt=75,
-        vmin=0.002,
-        vmax=.05
+        vmin=None,
+        vmax=None
     )   
-
 
 
 
 make_all_plots(
     ind_var_name='cc',
-    dep_var_name='lst',
-    aggregation='annual_mean',
-    years=None,
+    dep_var_name='heatwaves_grf_gapfilled',
+    aggregation='annual_sum',
+    years=None,#[2003, 2004, 2005, 2006, 2007],
     reset_caches=False,
     area_slice=None
 )
@@ -1174,10 +1183,10 @@ make_all_plots(
 #%%
 
 ind_var_name = 'cc'
-dep_var_name = 'heatwaves_gapfilled'
+dep_var_name = 'tmax_grf'
 
 years = None
-aggregation = 'annual_sum'
+aggregation = 'annual_mean'
 reset_caches = False
 area_slice = RESULTS_BBOX
 
@@ -1188,6 +1197,8 @@ paired_dfs = load_and_cache_all_coarsens(
     reset_caches=reset_caches,
 )
 
+
+#%%
 sname, dfs = load_binned_results(
     dep_var_name=dep_var_name,
     ind_var_name=ind_var_name,

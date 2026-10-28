@@ -9,42 +9,58 @@ from constants import (
     HEATWAVE_DAY_THRESH,
     LAT_CHUNK_SIZE,
     LON_CHUNK_SIZE,
-    TMAX_RECHUNKED_FILE
+    TMAX_RECHUNKED_FILE,
+    GRF_TMAX_PATH
 )
-from ufuncs import ensure_match_coords, local_cluster
+from ufuncs import ensure_match_coords, local_cluster, _check_coords_match
 from dask.diagnostics import ProgressBar
 import numpy as np
 import shutil
 import matplotlib.pyplot as plt
 
 HEATWAVE_DAY_THRESH = 3
+SOURCE = 'grf' # or zz
 
+TMAX_PATHS = {
+    'zz': TMAX_RECHUNKED_FILE,
+    'grf': GRF_TMAX_PATH
+}
+
+TMAX_VAR_NAME = {
+    'zz': 'Ta_TMAX',
+    'grf': 'tmax'
+}
 
 def load_data():
-    zz = xr.open_zarr(TMAX_RECHUNKED_FILE,
-                    consolidated=True)['Ta_TMAX'] / 10
+
+
+    tmax = xr.open_zarr(TMAX_PATHS[SOURCE],
+                    consolidated=True)[TMAX_VAR_NAME[SOURCE]] 
     
     # check if zz time has duplicates
-    if len(zz.time) != len(np.unique(zz.time)):
+    if len(tmax.time) != len(np.unique(tmax.time)):
         print("Warning: Duplicate time entries found in zz dataset. Removing duplicates.")
-        zz = zz.drop_duplicates('time')
+        tmax = tmax.drop_duplicates('time')
 
-    zz_pct = xr.open_zarr(STORAGE_DIR + 'percentiles/zz_tmax_95pc.zarr',
-                        consolidated=True)['Ta_TMAX_p95'] / 10
+    tmax_pct = xr.open_zarr(STORAGE_DIR + f'percentiles/{SOURCE}_tmax_95pc.zarr',
+                        consolidated=True)['Ta_TMAX_p95']
 
-    zz_pct_gapfilled = xr.open_zarr(STORAGE_DIR + 'percentiles/zz_tmax_95pc_gapfilled.zarr',
-                        consolidated=False)['Ta_TMAX_p95'] / 10
+    tmax_pct_gapfilled = xr.open_zarr(STORAGE_DIR + f'percentiles/{SOURCE}_tmax_95pc_gapfilled.zarr',
+                        consolidated=False)['Ta_TMAX_p95']
+
 
 
 
     era = xr.open_zarr(STORAGE_DIR + 'regridded/era5_t2m_p95_2003-2020_regridded.zarr',
                         consolidated=True)['heatwaves']
+    # ensure era has the same coords as tmax
+    era, tmax = ensure_match_coords(era, tmax)
     
 
-    pct = xr.Dataset({'zz_2003-2020': zz_pct,
-                      'zz_2003-2020_gapfilled': zz_pct_gapfilled, 'era5_2003-2020': era})
-    zz, pct = ensure_match_coords(zz, pct)
-    return zz, pct
+    pct = xr.Dataset({f'{SOURCE}_2003-2020': tmax_pct,
+                      f'{SOURCE}_2003-2020_gapfilled': tmax_pct_gapfilled, f'era5_2003-2020': era})
+    
+    return tmax, pct
 
 
 
@@ -130,7 +146,7 @@ if __name__ == '__main__':
 
             zz, pct = load_data()
 
-            for pctlkey in ['zz_2003-2020_gapfilled']:
+            for pctlkey in [f'{SOURCE}_2003-2020_gapfilled']:
                 print(f"Calculating annual heatwave-day sums for {pctlkey}...")
                 pctda = pct[pctlkey]
                 write_path = STORAGE_DIR + f'heatdays/heatwaves_annual_sum_{pctlkey}.zarr'
