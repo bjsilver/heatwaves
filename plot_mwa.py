@@ -29,18 +29,19 @@ IND_DIFF_THRESH = 10
 
 top_bins = {'cc': '90-100'}
 
+tmax_str = r'$\mathrm{T_{max}}$'
 pretty = {
     'heatwaves_gapfilled': 'gap-filled heatwaves',
     'heatwaves': 'heatwaves',
     'cc': 'canopy cover',
-    'tmax': 'daily maximum temperature',
-    'tmax_era5': 'daily maximum temperature (ERA5)',
+    'tmax': f'{tmax_str}',
+    'tmax_era5': f'{tmax_str} (ERA5)',
     'absthresh_heatwaves': 'absolute threshold heatwaves',
     'warmest_days': 'temperature of warmest days',
     'lst': 'LST',
-    'tmax_grf': 'daily maximum temperature (GRF)',
-    'tmax_grf_gam_noelev': 'daily maximum temperature (GAM+GRF)',
-    'tmax_grf_gam': 'daily maximum temperature (GAM+GRF)',
+    'tmax_grf': f'{tmax_str} (GRF)',
+    'tmax_grf_gam_noelev': f'{tmax_str} (GAM+GRF)',
+    'tmax_grf_gam': f'{tmax_str} (GAM+GRF)',
     'heatwaves_grf_gapfilled': 'gap-filled heatwaves (GRF)',
 }
 
@@ -836,6 +837,14 @@ def load_binned_results(
 
     return base_sname, dfs
 
+def _get_res_label(cf, return_float=False):
+    res = round(cf*ZZ_ORIGINAL_RES*100, 1) if cf is not None else round(ZZ_ORIGINAL_RES*100, 1)
+    label = f'≈{res: .1f} km'
+    if cf is None:
+        label = label + ' (original)'
+    if return_float:
+        return res
+    return label
 
 def plot_mwa_results_all(
     ind_var_name,
@@ -878,10 +887,7 @@ def plot_mwa_results_all(
     for i, cf in enumerate(cfs):
         df = dfs[cf].reindex(sorted_bins)
 
-        res = round(cf*ZZ_ORIGINAL_RES*100, 1) if cf is not None else round(ZZ_ORIGINAL_RES*100, 1)
-        label = f'≈{res: .1f} km'
-        if cf is None:
-            label = label + ' (original)'
+        res = _get_res_label(cf)
 
         if stat not in df.columns:
             raise ValueError(f"Unsupported stat '{stat}'. Available: {sorted(df.columns.tolist())}")
@@ -1029,6 +1035,40 @@ def plot_mean_cc_response(dep_var_name, ind_var_name, aggregation,
 
     fig.savefig(os.path.join(MWA_FIGDIR, f'{dep_var_name}_{aggregation}_vs_{ind_var_name}_mean_cc_response.png'), dpi=400, bbox_inches='tight')
 
+
+
+def plot_coarsen_effect(paired_dfs, dep_var_name, ind_var_name, aggregation):
+    rdf = pd.DataFrame()
+    for cf in paired_dfs.keys():
+        df = paired_dfs[cf].copy()
+
+        response = df['dep_diff'] / df['ind_diff']
+
+
+        valid = df['ind_diff'] != 0
+        response = df.loc[valid, 'dep_diff'] / (df.loc[valid, 'ind_diff'] * 0.1)
+        ind_vals = df.loc[valid, 'ind_diff']
+        quantifier = 'per 10% change '
+        
+        res = round(_get_res_label(cf, return_float=True), 2)
+        rdf.loc[res, 'mean'] = response.mean()
+        rdf.loc[res, 'std'] = response.std()
+        rdf.loc[res, 'count'] = response.count()
+        rdf.loc[res, 'se'] = response.std() / np.sqrt(response.count())
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+
+    ax.plot(rdf.index, rdf['mean'], marker='o', color='black', label='mean response')
+    ax.set_xlabel('resolution (km)', fontsize=12)
+    ax.set_ylabel(f'mean {pretty[dep_var_name]} response per 10% {pretty[ind_var_name]} loss', fontsize=12)
+    ax.grid(axis='y', linestyle='--', alpha=0.7)
+    ax.set_yscale('linear')
+
+    fig.savefig(os.path.join(MWA_FIGDIR, f'{dep_var_name}_{aggregation}_vs_{ind_var_name}_coarsen_effect.png'), dpi=400, bbox_inches='tight')
+
+
+
+
 def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
                    area_slice=None, reset_caches=None):
 
@@ -1052,25 +1092,25 @@ def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
         )
 
 
-    plot_mwa_results_all(
-        ind_var_name=ind_var_name,
-        dep_var_name=dep_var_name,
-        aggregation=aggregation,
-        years=years,
-        sname=sname,
-        dfs=dfs,
-        stat='mean',
-        area_slice=area_slice,
-        plot_resolution_corr=False,
-        print_summary=True,
-        min_count_per_bin=20,
-        relative=False,
-        print_stats=True,
-        reset_caches=reset_caches,
-        figsize = (12,5),
-        dpi=300,
+    # plot_mwa_results_all(
+    #     ind_var_name=ind_var_name,
+    #     dep_var_name=dep_var_name,
+    #     aggregation=aggregation,
+    #     years=years,
+    #     sname=sname,
+    #     dfs=dfs,
+    #     stat='mean',
+    #     area_slice=area_slice,
+    #     plot_resolution_corr=False,
+    #     print_summary=True,
+    #     min_count_per_bin=20,
+    #     relative=False,
+    #     print_stats=True,
+    #     reset_caches=reset_caches,
+    #     figsize = (12,5),
+    #     dpi=300,
 
-    )
+    # )
 
 
 
@@ -1144,6 +1184,13 @@ def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
     #     vmax=None
     # )   
 
+    plot_coarsen_effect(
+        paired_dfs=paired_dfs,
+        ind_var_name=ind_var_name,
+        dep_var_name=dep_var_name,
+        aggregation=aggregation
+
+    )
 
 
 make_all_plots(
@@ -1201,9 +1248,8 @@ paired_dfs = load_and_cache_all_coarsens(
     reset_caches=reset_caches,
 )
 
-
-#%%
 sname, dfs = load_binned_results(
+    paired_dfs=paired_dfs,
     dep_var_name=dep_var_name,
     ind_var_name=ind_var_name,
     aggregation=aggregation,
@@ -1211,6 +1257,10 @@ sname, dfs = load_binned_results(
     area_slice=area_slice,
     reset_caches=reset_caches,
 )
+
+
+#%%
+
 #%%
 paired_dfs = load_and_cache_all_coarsens(
     dep_var_name=dep_var_name,

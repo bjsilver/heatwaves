@@ -18,7 +18,7 @@ from scipy.spatial import cKDTree
 from constants import LST_DIR, STORAGE_DIR, GRF_RESULTS_DIR, ELEV_PATH, TMAX_RECHUNKED_FILE
 from grf_data import get_climatologically_valid_data
 from grf_evaluation import retrieve_final_model_results
-from grf_fit import predict_gam_baseline
+from grf_fit import predict_baseline
 from obs_data import define_local_azimuthal_projection
 from ufuncs import get_amazon_basin_mask, _check_coords_match, ensure_match_coords
 
@@ -271,7 +271,10 @@ def main(sdir):
 
     final_model_results = retrieve_final_model_results(sdir=sdir, model_type=MODEL_TYPE)
     model = final_model_results['model']
-    gam = final_model_results['gam']
+    if 'baseline' in final_model_results:
+        baseline_model = final_model_results['baseline']
+    else:
+        baseline_model = final_model_results['gam']
     ref_elev = final_model_results['ref_elev']
     features = final_model_results['features']
 
@@ -337,15 +340,15 @@ def main(sdir):
                 elev_p[s:e], tfeat, features, executor, MIN_WEIGHT
             )
 
-            # get the baseline tmax from the gam
+            # Add the fitted baseline to the tree model's residual prediction.
             doys = (np.arange(T) % 365 + 1)[:, None]
             elevs = elev_p[s:e][None, :]
 
             doys_2d = np.broadcast_to(doys, (T, e - s))
             elevs_2d = np.broadcast_to(elevs, (T, e - s))
 
-            baseline = predict_gam_baseline(gam, doys_2d.ravel(), 
-                                            elevs_2d.ravel(), ref_elev)
+            baseline = predict_baseline(baseline_model, doys_2d.ravel(),
+                                        elevs_2d.ravel(), ref_elev)
             baseline = baseline.reshape(T, e - s)
             pred[s:e] = resid + baseline.T
             
