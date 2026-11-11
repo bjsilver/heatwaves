@@ -24,25 +24,23 @@ def load_data():
     return era, hansen
 
 def load_regridder(era, hansen):
-    if not os.path.exists(ERA5_PATH+'hansen_to_era5_regridder.nc'):
+    regridder_path = '/uolstore/Research/b/b0256/Users/earbsi/hansen/era_grid/hansen_to_era5_regridder.nc'
+    if not os.path.exists(regridder_path):
         regridder = xe.Regridder(hansen, era, method='conservative_normed', periodic=False)
-        regridder.to_netcdf(ERA5_PATH+'hansen_to_era5_regridder.nc')
+        regridder.to_netcdf(regridder_path)
     else:
         regridder = xe.Regridder(hansen, era, method='conservative_normed', periodic=False, 
-                                reuse_weights=True, filename=ERA5_PATH+'hansen_to_era5_regridder.nc')
+                                reuse_weights=True, filename=regridder_path)
     return regridder
 
 def main():
     era, hansen = load_data()
     regridder = load_regridder(era, hansen)
     hansen_regridded = regridder(hansen)
-    hansen_regridded.to_zarr(HANSEN_DIR+'hansen_regridded.zarr', mode='w')
+    hansen_regridded.to_zarr('/uolstore/Research/b/b0256/Users/earbsi/hansen/era_grid/hansen_regridded.zarr', mode='w')
 #%%
 if __name__ == '__main__':
     with local_cluster(n_workers=16, threads_per_worker=1, memory_limit='8GB'):
         main()
 
 #%%
-hansen_regridded = xr.open_zarr(HANSEN_DIR+'hansen_regridded.zarr')
-diff = hansen_regridded['tree_cover'][-1] - hansen_regridded['tree_cover'][0]
-diff.plot.imshow()

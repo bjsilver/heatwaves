@@ -139,3 +139,16 @@ da_regridded.name = "elevation"
 da_regridded.attrs["source"] = "NOAA GLOBE (regridded to match heatwave template)"
 da_regridded.to_netcdf(STORAGE_DIR+"../elevation/orig_resolution_regridded/elevation_regridded.nc")
 
+
+#%% regrid to era5
+from calc_era5_percentiles import load_era5_t2m
+era5 = load_era5_t2m().isel(time=0).to_dataset(name='t2m')
+if not os.path.exists(STORAGE_DIR+"../elevation/era_regridded/elevation_to_era5_regrid_weights.nc"):
+    regridder_era5 = xe.Regridder(da, era5, "bilinear", reuse_weights=False)
+    regridder_era5.to_netcdf(STORAGE_DIR+"../elevation/era_regridded/elevation_to_era5_regrid_weights.nc")
+else:
+    regridder_era5 = xe.Regridder(da, era5, "bilinear", weights=STORAGE_DIR+"../elevation/era_regridded/elevation_to_era5_regrid_weights.nc")
+da_regridded_era5 = regridder_era5(da)
+da_regridded_era5.name = "elevation"
+da_regridded_era5.attrs["source"] = "NOAA GLOBE (regridded to match ERA5 template)"
+da_regridded_era5.to_netcdf(STORAGE_DIR+"../elevation/era_regridded/elevation_regridded.nc")

@@ -60,6 +60,7 @@ def intepolate_data_to_stations(mdf, recompute=False):
                 LST_DIR+'interped/lst_interped_obs.zarr',
                 chunk={'station': -1, 'time': -1},
             )
+            
 
             elev = xr.open_dataset(
                 os.path.join(STORAGE_DIR, '../' 'elevation/orig_resolution_regridded', 'elevation_regridded.nc')

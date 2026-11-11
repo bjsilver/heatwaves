@@ -3,7 +3,7 @@ import xarray as xr
 import numpy as np
 import os
 import dask.array as da
-from constants import HANSEN_DIR, MWA_DIR, STORAGE_DIR, TMAX_RECHUNKED_FILE, COARSEN_FACTORS, ELEV_PATH, LST_DIR, GRF_TMAX_PATH
+from constants import HANSEN_DIR, MWA_DIR, STORAGE_DIR, TMAX_RECHUNKED_FILE, COARSEN_FACTORS, ELEV_PATH, LST_DIR, GRF_TMAX_PATH, GRF_RESULTS_DIR
 import gc
 import time
 import json
@@ -54,9 +54,18 @@ def _coarsen_mean_min_valid(data_array, coarsen_factor, min_valid_fraction=COARS
     return mean.where((valid_count / total_pixels) >= min_valid_fraction)
 
 
+def _load_elevation(era=False):
+    if era:
+        da = xr.open_dataset('/uolstore/Research/b/b0256/Users/earbsi/elevation/era_regridded/elevation_regridded.nc')['elevation']
+    else:
+        da = xr.open_dataset(ELEV_PATH)['elevation']
+    elev = da.astype(np.float32)
+    return elev
+
+
 def _load_canopy_cover_and_loss(era=False):
     if era:
-        ds = xr.open_zarr(HANSEN_DIR+'regular_regridded_grid/hansen_regridded.zarr')
+        ds = xr.open_zarr('/uolstore/Research/b/b0256/Users/earbsi/hansen/era_grid/hansen_regridded.zarr', consolidated=False)
     else:
         ds = xr.open_zarr(os.path.join(HANSEN_DIR, 'hansen_tc_2000_2024_rechunked.zarr'), 
                         consolidated=False)
@@ -93,6 +102,10 @@ def load_ind_dep_data(ind_var_name, dep_var_name, include_cc_loss=False):
         dep_var = xr.open_zarr(LST_DIR+'regridded_rechunked.zarr')['LST'] / 10
     elif dep_var_name == 'tmax_grf':
         dep_var = xr.open_zarr(GRF_TMAX_PATH)['tmax']
+    elif dep_var_name == 'tmax_grf_gam_noelev':
+        dep_var = xr.open_zarr(GRF_RESULTS_DIR+ 'predictions/gam_noelev/grf_tmax_2003_2020.zarr')['tmax']
+    elif dep_var_name == 'tmax_grf_gam':
+            dep_var = xr.open_zarr(GRF_RESULTS_DIR+ 'predictions/gam/grf_tmax_2003_2020.zarr')['tmax']
 
     else:
         raise ValueError(f"Unsupported dependent variable name: {dep_var_name}")
@@ -706,7 +719,11 @@ def calc_moving_window(ind_var, cc_loss, dep_var, dep_var_name,
                        coarsen_factor=None, window_radius=1, sname=None,
                        neighbour_map_sname=None, overwrite=False):
 
-    elev = xr.open_dataset(ELEV_PATH)['elevation']
+    if 'era5' in dep_var_name:
+        elev = _load_elevation(era=True)
+    else:
+        elev = _load_elevation(era=False)
+    
     ref_ind_var = ind_var
     # check coords match elev
 
@@ -909,15 +926,16 @@ if __name__ == "__main__":
                        suppress_dask_warnings=True, use_dask_dashboard=USE_DASK_DASHBOARD) as client:
 
         # run_mwa_coarsen_loop(ind_var_name='cc', dep_var_agg='annual_mean',
-        #                      dep_var_name='tmax', client=client, overwrite=False)
+        #                      dep_var_name='tmax_grf_gam', client=client, overwrite=False)
 
         # run_mwa_coarsen_loop(ind_var_name='cc', dep_var_agg='annual_mean',
         #                              dep_var_name='lst', client=client, overwrite=False)
 
+        run_mwa(ind_var_name='cc_era5', dep_var_agg='annual_mean', coarsen_factor=None,
+                dep_var_name='tmax_era5', client=client, overwrite=False)
 
-
-        run_mwa_coarsen_loop(ind_var_name='cc', dep_var_agg='annual_sum',
-                            dep_var_name='heatwaves_grf_gapfilled', client=client, overwrite=False)
+        # run_mwa_coarsen_loop(ind_var_name='cc', dep_var_agg='annual_sum',
+        #                     dep_var_name='heatwaves_grf_gapfilled', client=client, overwrite=False)
 
         # run_mwa_coarsen_loop(ind_var_name='cc', 
         #                      dep_var_name='absthresh_heatwaves',

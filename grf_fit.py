@@ -18,9 +18,15 @@ az_crs = define_local_azimuthal_projection(recalculate=False)
 AMAZON_BASIN = get_amazon_basin_mask(buffer_km=0)['vector'].to_crs(az_crs)
 N_JOBS_MODELS = 70
 RF_FEATURES = ['LST', 'doy_sin', 'doy_cos', 'day']
+DEFAULT_GAM_PARAMS = {
+    'n_splines': 24, 'seasonal_lam': 0.01, 'lapse_lam': 0.01, 'station_lam': 1000,
+}
 
 
-def fit_gam(df):
+def fit_gam(df, n_splines=DEFAULT_GAM_PARAMS['n_splines'],
+            seasonal_lam=DEFAULT_GAM_PARAMS['seasonal_lam'],
+            lapse_lam=DEFAULT_GAM_PARAMS['lapse_lam'],
+            station_lam=DEFAULT_GAM_PARAMS['station_lam']):
     gdf = df.copy().dropna()
     gdf = gdf.reset_index()
 
@@ -40,25 +46,25 @@ def fit_gam(df):
     # Smooth seasonal baseline
     seasonal = s(
         0,
-        n_splines=12,
+        n_splines=n_splines,
         basis="cp",
         edge_knots=[0.5, 365.5],
-        lam=10,
+        lam=seasonal_lam,
     )
 
     # Seasonal lapse rate: elevation × smooth function of DOY
     seasonal_lapse = s(
         0,
         by=1,
-        n_splines=12,
+        n_splines=n_splines,
         basis="cp",
         edge_knots=[0.5, 365.5],
-        lam=10,
+        lam=lapse_lam,
     )
 
     # Station effects account for persistent differences
     # in mean temperature between stations.
-    station_effect = f(2, lam=10)
+    station_effect = f(2, lam=station_lam)
 
     gam_seasonal = LinearGAM(
         seasonal + seasonal_lapse + station_effect,
@@ -67,14 +73,7 @@ def fit_gam(df):
 
     return gam_seasonal, ref_elev
 
-def fit_model(train_stations, model_type="rf", parallel=None):
-
-    y_train = train_stations['tmax_resid'].astype(float).values.reshape(-1, 1)
-    X_train = train_stations[RF_FEATURES].values
-    coords_train = train_stations[['easting', 'northing']].values
-
-
-
+def default_model_params(model_type):
     if model_type == "rf":
         model_hyperparameters = {
             "n_estimators": 40,
@@ -97,6 +96,20 @@ def fit_model(train_stations, model_type="rf", parallel=None):
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
+    return {"band_width": band_width, "model_hyperparameters": model_hyperparameters}
+
+
+def fit_model(train_stations, model_type="rf", parallel=None,
+              band_width=None, model_hyperparameters=None):
+    y_train = train_stations['tmax_resid'].astype(float).values.reshape(-1, 1)
+    X_train = train_stations[RF_FEATURES].values
+    coords_train = train_stations[['easting', 'northing']].values
+
+    defaults = default_model_params(model_type)
+    if band_width is None:
+        band_width = defaults["band_width"]
+    if model_hyperparameters is None:
+        model_hyperparameters = defaults["model_hyperparameters"]
 
     model = PyGRFBuilder(
             adaptive="adaptive",
@@ -284,10 +297,10 @@ def predict_tmax(
 
     return pdf
     
-def fit_gam_and_calculate_residuals(train_stations):
+def fit_gam_and_calculate_residuals(train_stations, gam_params=None):
     """Fit the GAM baseline and calculate Tmax residuals."""
 
-    gam, ref_elev = fit_gam(train_stations)
+    gam, ref_elev = fit_gam(train_stations, **(gam_params or {}))
 
     baseline = predict_gam_baseline(
         gam,
@@ -303,7 +316,8 @@ def fit_gam_and_calculate_residuals(train_stations):
 
     return train_stations, gam, ref_elev
 
-def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None):
+def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None,
+                           gam_params=None, model_params=None):
     coord_df = rfd.groupby('station_id')['geometry'].first()
     stations_in_basin = coord_df[coord_df.geometry.within(AMAZON_BASIN.geometry.iloc[0])].index
     stations_in_basin = rfd.loc[stations_in_basin]
@@ -323,13 +337,14 @@ def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None):
         predictions = pd.DataFrame(index=test_stations.index, columns=['obs', 'pred'])  
         
         # fit the seasonal gam and get the seasonal lapse rate for this fold
-        train_stations, gam, ref_elev = fit_gam_and_calculate_residuals(train_stations)
+        train_stations, gam, ref_elev = fit_gam_and_calculate_residuals(train_stations, gam_params)
 
 
         model = fit_model(
             train_stations,
             model_type=model_type,
             parallel=parallel,
+            **(model_params or {}),
         )
 
         predictions = predict_tmax(
@@ -352,7 +367,7 @@ def add_aux_time_features(rfd):
     rfd['day'] = (datetimes - datetimes.min()).days
     return rfd
 
-def fit_evaluate_grf(df, sdir, model_type="rf"):
+def fit_evaluate_grf(df, sdir, model_type="rf", gam_params=None, model_params=None):
 
     rfd = df.copy()
     
@@ -368,12 +383,14 @@ def fit_evaluate_grf(df, sdir, model_type="rf"):
     
     # One persistent thread pool is reused for every fold and the final fit.
     with Parallel(n_jobs=N_JOBS_MODELS, backend="threading") as parallel:
-        # kfold_cross_validation(rfd, sdir, model_type=model_type, parallel=parallel)
+        kfold_cross_validation(rfd, sdir, model_type=model_type, parallel=parallel,
+                               gam_params=gam_params, model_params=model_params)
         print("Cross-validation complete; fitting final model on all stations...")
 
         # train final model on all data
-        rfd, gam, ref_elev = fit_gam_and_calculate_residuals(rfd)
-        final_model = fit_model(rfd, model_type=model_type, parallel=parallel)
+        rfd, gam, ref_elev = fit_gam_and_calculate_residuals(rfd, gam_params)
+        final_model = fit_model(rfd, model_type=model_type, parallel=parallel,
+                                **(model_params or {}))
         feature_responses = test_feature_partial_dependencies(rfd, final_model, parallel)
 
     final_model_results = {'model': final_model, 'feature_responses': feature_responses,
@@ -398,8 +415,6 @@ if __name__ == '__main__':
         lst_correlation_threshold=-np.inf,
         elevation_threshold=np.inf
     )
-    fit_evaluate_grf(df, sdir='gam_noelev', model_type="rf")
-
-
+    fit_evaluate_grf(df, sdir='gam_noelev', model_type="xgb")
 
 

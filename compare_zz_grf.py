@@ -15,7 +15,7 @@ import pandas as pd
 from constants import ZZ_ORIGINAL_RES
 
 zz = xr.open_zarr(TMAX_RECHUNKED_FILE)['Ta_TMAX'] / 10
-grf = xr.open_zarr(GRF_RESULTS_DIR+'predictions/grf_tmax_2003_2020.zarr')['tmax'] 
+grf = xr.open_zarr(GRF_RESULTS_DIR+'predictions/gam_noelev/grf_tmax_2003_2020.zarr')['tmax'] 
 elev = xr.open_dataset(ELEV_PATH)['elevation']
 lst = xr.open_zarr(LST_DIR+'regridded_rechunked.zarr')['LST'] / 10
 
@@ -33,21 +33,6 @@ cc, zz = ensure_match_coords(cc, zz)
 ds = xr.Dataset({'zz': zz, 'grf': grf, 'elev': elev, 'lst': lst})
 ds['diff'] = ds['grf'] - ds['zz']
 
-
-
-#%%
-with local_cluster(n_workers=6, threads_per_worker=6, memory_limit='110GB',
-                   processes=True, dashboard_address=':2579',
-                   suppress_dask_warnings=False) as cluster:
-    ds_mean = ds.mean('time').compute()
-
-#%% slice ds mean to max valid value of ds['grf']
-grf_small = ds_mean['grf'].dropna(dim='lat', how='all').dropna(dim='lon', how='all')
-ds_mean = ds_mean.sel(lat=slice(grf_small.lat.min(), grf_small.lat.max()), 
-                      lon=slice(grf_small.lon.min(), grf_small.lon.max()))
-
-
-#%% compare for some smaller areas
 def plot_comparison(ds_mean, 
                     add_gridlines=False, gridline_interval=5,
                     wspace=0.05, hspace=0.05):
@@ -120,6 +105,22 @@ def plot_comparison(ds_mean,
         ax.set_ylabel('')
     # make the axes closer together
     fig.subplots_adjust(wspace=wspace, hspace=hspace)
+
+
+#%%
+with local_cluster(n_workers=6, threads_per_worker=6, memory_limit='110GB',
+                   processes=True, dashboard_address=':2579',
+                   suppress_dask_warnings=False) as cluster:
+    ds_mean = ds.mean('time').compute()
+
+#%% slice ds mean to max valid value of ds['grf']
+grf_small = ds_mean['grf'].dropna(dim='lat', how='all').dropna(dim='lon', how='all')
+ds_mean = ds_mean.sel(lat=slice(grf_small.lat.min(), grf_small.lat.max()), 
+                      lon=slice(grf_small.lon.min(), grf_small.lon.max()))
+
+
+#%% compare for some smaller areas
+
 #%%
 plot_comparison(ds_mean.sel(lat=slice(-9, -8), lon=slice(-56, -55)), 
                      add_gridlines=True, gridline_interval=1,
@@ -258,3 +259,30 @@ post['diff'].dropna(dim='lat', how='all').dropna(dim='lon', how='all').plot.imsh
 
 diff = post['diff'] - pre['diff']
 diff.dropna(dim='lat', how='all').dropna(dim='lon', how='all').plot.imshow(vmin=-2, vmax=2, cmap='RdBu_r')
+
+#%%
+
+    
+pds = ds.loc[{'lat':slice(-10.8, -10.2), 'lon':slice(-72.8, -72.2)}].mean('time').compute().squeeze()
+
+plot_comparison(pds, add_gridlines=True, gridline_interval=1, wspace=0.2, hspace=0)
+
+#%%
+grf_old = xr.open_zarr(GRF_RESULTS_DIR+'predictions/grf_tmax_2003_2020.zarr')['tmax'] 
+grf_new = xr.open_zarr(GRF_RESULTS_DIR+'predictions/gam_noelev/grf_tmax_2003_2020.zarr')['tmax'] 
+
+grf_old, grf_new = ensure_match_coords(grf_old, grf_new)
+
+ds = xr.Dataset({'grf_old': grf_old, 'grf_new': grf_new, 'elev': elev, 'lst': lst})
+
+fig = plt.figure(figsize=(12, 12))
+axes = fig.subplots(2, 2, subplot_kw={'projection': ccrs.PlateCarree()})
+ds.loc[{'lat':slice(-14, -12), 'lon':slice(-62, -60)}].mean('time').compute().squeeze()['grf_old'].plot.imshow(ax=axes[0], cmap='magma', add_colorbar=True, vmin=28, vmax=33,
+                              cbar_kwargs={'label': 'Tmax (°C)', 'orientation': 'vertical',
+                                           'shrink': 0.5, 'pad': 0.02})
+axes[0].set_title('Old method mean Tmax 2003-2020')
+ds.loc[{'lat':slice(-14, -12), 'lon':slice(-62, -60)}].mean('time').compute().squeeze()['grf_new'].plot.imshow(ax=axes[1], cmap='magma', add_colorbar=True, vmin=28, vmax=33,
+                              cbar_kwargs={'label': 'Tmax (°C)', 'orientation': 'vertical',
+                                           'shrink': 0.5, 'pad': 0.02})
+axes[1].set_title('New method mean Tmax 2003-2020')
+fig.subplots_adjust(wspace=0)

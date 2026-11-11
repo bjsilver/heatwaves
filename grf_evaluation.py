@@ -23,11 +23,29 @@ AMAZON_BASIN = get_amazon_basin_mask(buffer_km=0)['vector']
 figpath = FIGDIR + 'grf_evaluation/'
 os.makedirs(figpath, exist_ok=True)
 
-FEATURES = ['LST', 'elevation', 'doy_sin', 'doy_cos', 'day']
 
-pretty_model = {'grf': 'Geographical Random Forest', 'zz': 'Zhang+Zhou',
-                'xgb': 'Geographical XGBoost'}
-LABEL = 'XGB'
+pretty_model = {'grf': 'Geographical random forest', 'zz': 'Zhang+Zhou',
+                'xgb': 'Geographical XGBoost', 'era': 'ERA5'}
+
+pretty_model_abbr = {'grf': 'GRF', 'zz': 'ZZ', 'xgb': 'XGB', 'era': 'ERA5'}
+_model_colours = {'grf': 'darkorange', 'zz': 'blue', 'era': 'green', 'xgb': 'purple'}
+
+# model_type can be a single tree model ('grf') or a list of them (['grf', 'xgb'])
+def as_list(model_type):
+    return [model_type] if isinstance(model_type, str) else list(model_type)
+
+def plot_models(model_type):
+    return ['era', 'zz'] + as_list(model_type)
+
+def model_tag(model_type):
+    return '_'.join(as_list(model_type))
+
+def panel_grid(n):
+    return (1, 3) if n == 3 else (2, 2)
+
+
+PRETTY_FEATURES = {'LST': 'Land Surface Temperature', 'elevation': 'Elevation', 
+                    'doy': 'Day of Year', 'day': 'Day'}
 
 def retrieve_pickled_results(sdir, model_type="rf"):
 
@@ -78,12 +96,13 @@ def calc_evaluation_metrics(x, y):
     nmb = np.sum(y - x) / np.sum(x)
     return rmse, mae, r2, nmb
 
-def format_evaluation_plot_ax(ax, x, y):
+def format_evaluation_plot_ax(ax, df):
 
-    ax.set_xlim(max(min(x), min(y)), min(max(x), max(y)))
-    ax.set_ylim(max(min(x), min(y)), min(max(x), max(y)))
-    # plot a 1:1 line
-    ax.plot([min(x), max(x)], [min(x), max(x)], color='red', linestyle='--', linewidth=2)
+    maxlim = max([df[sr].dropna().quantile(0.999) for sr in df])
+    minlim = min([df[sr].dropna().quantile(0.001) for sr in df])
+    ax.set_xlim(minlim, maxlim*1.02)
+    ax.set_ylim(minlim, maxlim*1.02)
+    
     ax.set_xlabel('Observed Tmax (°C)')
     ax.set_ylabel('Predicted Tmax (°C)')
     
@@ -93,10 +112,18 @@ def format_evaluation_plot_ax(ax, x, y):
     # make axis background grey
     ax.set_facecolor('lightgrey')
 
+    # add a 1:1 line
+    ax.plot([minlim, maxlim*1.02], [minlim, maxlim*1.02], ls='--', lw=1,
+            alpha=.7, color='white')
 
-def evaluation_plot(x, y, title, sfname):
 
 
+
+
+def evaluation_plot(df, x_name, y_name, title, sfname,
+                    text_loc=(0.05, 0.95), dpi=150):
+
+    x, y = df[x_name], df[y_name]
     # plot a density scatter plot of tmax_observed vs tmax_predicted
     fig, ax = plt.subplots(figsize=(8, 8))
 
@@ -113,7 +140,7 @@ def evaluation_plot(x, y, title, sfname):
 
     
     rmse, mae, r2, nmb = calc_evaluation_metrics(x, y)
-    format_evaluation_plot_ax(ax, x, y)
+    format_evaluation_plot_ax(ax, df)
 
     # plot a text box with the RMSE, MAE, R2, and NMB values
     textstr = '\n'.join((
@@ -123,7 +150,7 @@ def evaluation_plot(x, y, title, sfname):
         f'NMB: {nmb:.2%}'
     ))
     props = dict(boxstyle='round', facecolor='white', alpha=1)
-    ax.text(0.05, 0.95, textstr, transform=ax.transAxes, fontsize=12,
+    ax.text(text_loc[0], text_loc[1], textstr, transform=ax.transAxes, fontsize=12,
             verticalalignment='top', bbox=props)
 
     heatmap, xedges, yedges = np.histogram2d(x, y, bins=50)
@@ -155,58 +182,61 @@ def interpolate_zz_to_stations(meta, recompute=False):
         interpolated_zz.to_zarr(STORAGE_DIR+'/tmax/obs_interped/tmax_interpolated.zarr', mode='w',
         zarr_format=2)
 
-def merge_zz_into_df(df, zz_interped):
-    zz = zz_interped.to_pandas()
-    zz.index = pd.DatetimeIndex([pd.Timestamp(i.strftime()) for i in  zz.index])
-    zz = zz.stack() / 10
-    zz.name = 'tmax_pred_zz'
-    zz.index.names = ['datetime', 'station_id']
+def merge_interped_into_df(df, interped, name):
+    idf = interped.to_pandas()
+    idf.index = pd.DatetimeIndex([pd.Timestamp(i.strftime()) for i in  idf.index])
+    idf = idf.stack()
+    idf.name = name
+    idf.index.names = ['datetime', 'station_id']
     # merge into df as a new column, but drop zz where multiindex doesn't overlap
-    df = df.merge(zz, how='left', left_index=True, right_index=True)
+    df = df.merge(idf, how='left', left_index=True, right_index=True)
     return df
 
-def evaluation_plot_with_zz(obs, rf_pred, zz_pred, title, sfname):
-    # plot a scatter plot of tmax_observed vs tmax_predicted and tmax
-    fig, ax = plt.subplots(figsize=(8, 8))
+def evaluation_plot_with_others(df, title, sfname, alpha, dpi=150,
+                                text_loc=(0.05, 0.95),
+                                max_elevation=np.inf, model_type='grf'):
 
-    ax.scatter(obs, zz_pred, alpha=0.5, s=10, color='blue', label='ZZ Predicted')
-    ax.scatter(obs, rf_pred, alpha=0.5, s=10, color='orange', label='MGWR Predicted')
 
-    format_evaluation_plot_ax(ax, obs, zz_pred)
+    if max_elevation is not np.inf:
+        elev = xr.open_zarr(STORAGE_DIR+'elevation/elev_interped_obs.zarr')['elevation'].compute()
+        stations_in = elev[elev <= max_elevation].station.values
+        # index by outer row multiindex level
+        df = df[df.index.get_level_values('station_id').isin(stations_in)].copy()
 
     # generate a legend with the evaluation metrics for each model
-    rmse_zz, mae_zz, r2_zz, nmb_zz = calc_evaluation_metrics(obs, zz_pred)
-    rmse_mgwr, mae_mgwr, r2_mgwr, nmb_mgwr = calc_evaluation_metrics(obs, rf_pred)
+    metrics = pd.DataFrame(columns=['rmse', 'mae', 'r2', 'nmb'])
+    for model in plot_models(model_type):
+        rmse, mae, r2, nmb = calc_evaluation_metrics(df['obs'], df[model])
+        metrics.loc[model] =  [rmse, mae, r2, nmb]
+    
 
-    # plot a text box with the RMSE, MAE, R2, and NMB values for each model
-    textstr_zz = '\n'.join((
-        f'ZZ Predicted:',
-        f'RMSE: {rmse_zz:.2f} °C',
-        f'MAE: {mae_zz:.2f} °C',
-        f'R²: {r2_zz:.2f}',
-        f'NMB: {nmb_zz:.2%}',
+    # plot a scatter plot of tmax_observed vs tmax_predicted and tmax
+    fig, axes = plt.subplots(*panel_grid(len(plot_models(model_type))), figsize=(12, 12), dpi=dpi)
+    for ax, model in zip(np.ravel(axes), plot_models(model_type)):
+    
+        ax.scatter(df['obs'], df[model], alpha=alpha, s=10, 
+                   color=_model_colours[model], label=f'{pretty_model_abbr[model]} predicted')
+        format_evaluation_plot_ax(ax, df)
+        ax.set_title(f'{pretty_model[model]}', fontsize=14)
+
+        textstr = '\n'.join((
+            f'RMSE: {metrics.loc[model, "rmse"]:.2f} °C',
+            f'MAE: {metrics.loc[model, "mae"]:.2f} °C',
+            f'R²: {metrics.loc[model, "r2"]:.2f}',
+            f'NMB: {metrics.loc[model, "nmb"]:.2%}'
         ))
+        ax.text(text_loc[0], text_loc[1], textstr, transform=ax.transAxes, fontsize=12,
+                verticalalignment='top', horizontalalignment='center',
+                bbox=dict(boxstyle='round', facecolor='white', 
+                                                   alpha=1,edgecolor=_model_colours[model]))
 
-    textstr_mgwr = '\n'.join((
-        f'{LABEL} Predicted:',
-        f'RMSE: {rmse_mgwr:.2f} °C',
-        f'MAE: {mae_mgwr:.2f} °C',
-        f'R²: {r2_mgwr:.2f}',
-        f'NMB: {nmb_mgwr:.2%}',
-        ))
 
-    ax.text(0.05, 0.95, textstr_zz, transform=ax.transAxes, fontsize=12,
-            verticalalignment='top', bbox=dict(boxstyle='round', facecolor='white', alpha=1,
-                                            edgecolor='blue'))
-    ax.text(0.95, 0.05, textstr_mgwr, transform=ax.transAxes, fontsize=12,
-            verticalalignment='bottom', horizontalalignment='right', bbox=dict(boxstyle='round', facecolor='white', alpha=1,
-                                            edgecolor='orange'))
 
     fig.savefig(figpath + sfname+'.png', dpi=300, bbox_inches='tight')
     
 
 def plot_eval_metrics_map(df, meta, metric, suptitle,
-                          spath_prefix):
+                          spath_prefix, model_type):
 
     metric_equations = {
         'rmse': lambda x, y: sklearn.metrics.root_mean_squared_error(x, y),
@@ -220,18 +250,17 @@ def plot_eval_metrics_map(df, meta, metric, suptitle,
                       'r2':'RdYlGn', 
                       'nmb':'RdBu_r'}
 
-    met_grf = df.groupby('station_id').apply(lambda x: metric_equations[metric](x['obs'], x['pred']))
-    met_zz = df.groupby('station_id').apply(lambda x: metric_equations[metric](x['obs'], x['tmax_pred_zz']))
+    models = plot_models(model_type)
+    gdf = meta.copy().set_index('station_id')
+    for model in models:
+        met = df.groupby('station_id').apply(lambda x: metric_equations[metric](x['obs'], x[model]))
+        gdf = gdf.join(met.rename(f'{metric}_{model}'))
 
-    gdf = meta.copy()
-    gdf = gdf.set_index('station_id').join(met_grf.rename(f'{metric}_grf')).join(met_zz.rename(f'{metric}_zz'))
+    fig = plt.figure(figsize=(20, 8) if len(models) == 3 else (14, 14))
+    axes = [fig.add_subplot(*panel_grid(len(models)), i + 1, projection=CRS) for i in range(len(models))]
 
-    fig = plt.figure(figsize=(14, 8))
-    ax_grf = fig.add_axes(121, projection=CRS)
-    ax_zz = fig.add_axes(122, projection=CRS)
-
-    ulim = max(gdf[f'{metric}_grf'].quantile(.95), gdf[f'{metric}_zz'].quantile(.95))
-    llim = min(gdf[f'{metric}_grf'].quantile(.05), gdf[f'{metric}_zz'].quantile(.05))
+    ulim = max(gdf[f'{metric}_{model}'].quantile(.95) for model in models)
+    llim = min(gdf[f'{metric}_{model}'].quantile(.05) for model in models)
     if metric == 'nmb': # centre lims around 0 for nmb
         ulim = max(abs(llim), abs(ulim))
         llim = -ulim
@@ -239,7 +268,7 @@ def plot_eval_metrics_map(df, meta, metric, suptitle,
         llim = -ulim
 
 
-    for ax, model in zip([ax_grf, ax_zz], ['grf', 'zz']):
+    for ax, model in zip(axes, models):
         # add satellite basemap
         ax.set_title(pretty_model[model], fontsize=16)
         ax.set_axis_off()
@@ -259,20 +288,20 @@ def plot_eval_metrics_map(df, meta, metric, suptitle,
         ctx.add_basemap(ax, crs=CRS, source=ctx.providers.Esri.WorldImagery,
                                 attribution='')
 
-    fig.suptitle(suptitle, fontsize=18, y=.83)
+    fig.suptitle(suptitle, fontsize=18, y=.83 if len(models) == 3 else .93)
     fig.savefig(figpath + f'{spath_prefix}_{metric}_evalmap.png', dpi=300, bbox_inches='tight')
 
-def plot_eval_metrics_maps(df, meta, mean_df):
+def plot_eval_metrics_maps(df, meta, mean_df, model_type):
     daily_metrics = ['rmse', 'mae', 'r2', 'nmb']
     annual_metrics = ['rmse', 'mae', 'nmb']
     for metric in daily_metrics:
         plot_eval_metrics_map(df, meta, metric, suptitle=r'Daily T$\mathrm{_{max}}$ evaluation map',
-                            spath_prefix='daily')
+                            spath_prefix='daily', model_type=model_type)
     for metric in annual_metrics:
         plot_eval_metrics_map(mean_df, meta, metric, suptitle=r'Annual mean T$\mathrm{_{max}}$ evaluation map',
-                            spath_prefix='annual_mean')
+                            spath_prefix='annual_mean', model_type=model_type)
 
-def seasonal_evaluation_plot(df):
+def seasonal_evaluation_plot(df, model_type='grf'):
     df = df.copy()
     # drop all leap days
     df = df[~((df.index.get_level_values('datetime').month == 2) & (df.index.get_level_values('datetime').day == 29))]
@@ -283,8 +312,9 @@ def seasonal_evaluation_plot(df):
     ax = fig.add_subplot(gs[0, :])
     # plot the observed and predicted tmax as a function of day of year
     ax.plot(doy_mean.index, doy_mean['obs'], label='Observed', color='black', lw=2)
-    ax.plot(doy_mean.index, doy_mean['tmax_pred_zz'], label='ZZ predicted', color='blue', lw=2)
-    ax.plot(doy_mean.index, doy_mean['pred'], label=f'{LABEL} predicted', color='orange', lw=2)
+    for model in plot_models(model_type):
+        ax.plot(doy_mean.index, doy_mean[model], label=f'{pretty_model_abbr[model]} predicted',
+                color=_model_colours[model], lw=2)
     ax.set_xlabel('day of year')
     ax.set_ylabel(r'$\mathrm{T_{max}}$ (°C)')
     ax.legend()
@@ -297,14 +327,15 @@ def seasonal_evaluation_plot(df):
     )
     season_order = ['DJF', 'MAM', 'JJA', 'SON']
     metric_positions = {'RMSE': 0, 'MAE': 1, 'R²': 2, 'NMB': 3}
-    seasonal_metrics = {metric: {'GRF': [], 'ZZ': []} for metric in metric_positions}
+    models = plot_models(model_type)
+    seasonal_metrics = {metric: {model: [] for model in models} for metric in metric_positions}
 
     for season_name in season_order:
         season_df = df.loc[season == season_name]
-        for model, prediction_column in [('GRF', 'pred'), ('ZZ', 'tmax_pred_zz')]:
-            valid = season_df[['obs', prediction_column]].dropna()
+        for model in models:
+            valid = season_df[['obs', model]].dropna()
             metric_values = calc_evaluation_metrics(
-                valid['obs'].to_numpy(), valid[prediction_column].to_numpy()
+                valid['obs'].to_numpy(), valid[model].to_numpy()
             )
             for metric, position in metric_positions.items():
                 seasonal_metrics[metric][model].append(metric_values[position])
@@ -312,9 +343,10 @@ def seasonal_evaluation_plot(df):
     for i, (metric, values) in enumerate(seasonal_metrics.items()):
         metric_ax = fig.add_subplot(gs[1 + i // 2, i % 2])
         x = np.arange(len(season_order))
-        width = 0.36
-        metric_ax.bar(x - width / 2, values['GRF'], width, label=LABEL, color='orange')
-        metric_ax.bar(x + width / 2, values['ZZ'], width, label='ZZ', color='blue')
+        width = 0.81 / len(models)
+        for j, model in enumerate(models):
+            metric_ax.bar(x + (j - (len(models) - 1) / 2) * width, values[model], width,
+                          label=pretty_model_abbr[model], color=_model_colours[model])
         metric_ax.set_xticks(x, season_order)
         metric_ax.set_title(f'Seasonal {metric}')
         metric_ax.set_ylabel(metric)
@@ -322,9 +354,9 @@ def seasonal_evaluation_plot(df):
         metric_ax.legend()
 
     fig.tight_layout()
-    fig.savefig(figpath + 'grf_seasonal_evaluation.png', dpi=300, bbox_inches='tight')
+    fig.savefig(figpath + f'{model_tag(model_type)}_seasonal_evaluation.png', dpi=300, bbox_inches='tight')
 
-def trend_evaluation_plot(df):
+def trend_evaluation_plot(df, model_type='grf'):
     df = df.copy()
     tdf = df.reset_index().set_index('datetime')
     tdf = tdf.groupby('station_id').resample('YS').mean().reset_index()
@@ -339,8 +371,10 @@ def trend_evaluation_plot(df):
     gs = fig.add_gridspec(3, 2, height_ratios=[1.25, 1, 1])
     ax = fig.add_subplot(gs[0, :])
     ax.plot(annual_mean.index, annual_mean['obs'], label='Observed', color='black', lw=1.5, marker='.')
-    ax.plot(annual_mean.index, annual_mean['tmax_pred_zz'], label='ZZ predicted', color='blue', lw=1.5, marker='.')
-    ax.plot(annual_mean.index, annual_mean['pred'], label=f'{LABEL} predicted', color='orange', lw=1.5, marker='.')
+    models = plot_models(model_type)
+    for model in models:
+        ax.plot(annual_mean.index, annual_mean[model], label=f'{pretty_model_abbr[model]} predicted',
+                color=_model_colours[model], lw=1.5, marker='.')
     ax.set_xlabel('Year')
     ax.set_ylabel(r'$\mathrm{T_{max}}$ (°C)')
     ax.set_title('Annual mean T$_{max}$ trend')
@@ -348,22 +382,23 @@ def trend_evaluation_plot(df):
 
     years = np.sort(np.unique(annual_mean.index.year))
     metric_positions = {'RMSE': 0, 'MAE': 1, 'R²': 2, 'NMB': 3}
-    annual_metrics = {metric: {'GRF': [], 'ZZ': []} for metric in metric_positions}
+    annual_metrics = {metric: {model: [] for model in models} for metric in metric_positions}
 
     for year in years:
         year_df = tdf[tdf.index.year == year]
-        for model, prediction_column in [('GRF', 'pred'), ('ZZ', 'tmax_pred_zz')]:
-            valid = year_df[['obs', prediction_column]].dropna()
+        for model in models:
+            valid = year_df[['obs', model]].dropna()
             metric_values = calc_evaluation_metrics(
-                valid['obs'].to_numpy(), valid[prediction_column].to_numpy()
+                valid['obs'].to_numpy(), valid[model].to_numpy()
             )
             for metric, position in metric_positions.items():
                 annual_metrics[metric][model].append(metric_values[position])
 
     for i, (metric, values) in enumerate(annual_metrics.items()):
         metric_ax = fig.add_subplot(gs[1 + i // 2, i % 2])
-        metric_ax.plot(years, values['GRF'], label=LABEL, color='orange', marker='o', lw=1.5)
-        metric_ax.plot(years, values['ZZ'], label='ZZ', color='blue', marker='o', lw=1.5)
+        for model in models:
+            metric_ax.plot(years, values[model], label=pretty_model_abbr[model],
+                           color=_model_colours[model], marker='o', lw=1.5)
         metric_ax.set_title(f'Annual {metric}')
         metric_ax.set_ylabel(metric)
         metric_ax.grid(axis='y', alpha=0.3)
@@ -373,7 +408,7 @@ def trend_evaluation_plot(df):
         metric_ax.legend()
 
     fig.tight_layout()
-    fig.savefig(figpath + 'grf_annual_trend_evaluation.png', dpi=300, bbox_inches='tight')
+    fig.savefig(figpath + f'{model_tag(model_type)}_annual_trend_evaluation.png', dpi=300, bbox_inches='tight')
 
 
 def retrieve_final_model_results(sdir, model_type="rf"):
@@ -382,41 +417,86 @@ def retrieve_final_model_results(sdir, model_type="rf"):
         results = pkl.load(f)
     return results
 
-def plot_feature_importance_maps(results):
-    mod = results['model']
+def plot_feature_importance(results):
 
-    feature_importances = pd.DataFrame(columns=FEATURES + ['x', 'y'])
+    mod = results['model']
+    features = results['features']
+
+    feature_importances = pd.DataFrame(columns=features)
     for i, local_model in enumerate(mod.local_models):
         station_id = mod.station_ids[i]
         fimp = local_model.feature_importances_
         x, y = mod.station_coords[i]
-        feature_importances.loc[station_id] = list(fimp) + [x, y]
+        feature_importances.loc[station_id] = list(fimp)
 
-    gdf = gpd.GeoDataFrame(feature_importances, geometry=gpd.points_from_xy(feature_importances['x'], feature_importances['y']), crs=CRS)
-    # sum doy_sin and doy_cos to get a single feature importance for day of year
-    gdf['doy'] = gdf['doy_sin'] + gdf['doy_cos']
-    gdf = gdf.drop(columns=['doy_sin', 'doy_cos', 'x', 'y'])
+    if 'doy_sin' in feature_importances.columns and 'doy_cos' in feature_importances.columns:
+        feature_importances['doy'] = feature_importances['doy_sin'] + feature_importances['doy_cos']
+        feature_importances = feature_importances.drop(columns=['doy_sin', 'doy_cos'])
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    feature_importances.mean().plot(kind='bar', ax=ax)
+    # add std as error bars
+    ax.errorbar(x=np.arange(len(feature_importances.columns)),
+                y=feature_importances.mean(),
+                 yerr=feature_importances.std(),
+                 fmt='none', ecolor='black', capsize=5)
+    # pretty labels
+    ax.set_xticklabels([PRETTY_FEATURES.get(col, col) for col in feature_importances.columns], 
+                       rotation=0)
+    ax.set_ylabel('realtive feature importance')
+    ax.grid(axis='y', alpha=0.3)
 
 
 
-    pretty_features = {'LST': 'Land Surface Temperature', 'elevation': 'Elevation', 
-                    'doy': 'Day of Year', 'day': 'Day'}
+def plot_feature_importance_maps(results, model_type='grf'):
+    # results is a list with one final-model result per tree model in model_type
+    model_types = as_list(model_type)
+    gdfs = []
+    for res in results:
+        mod = res['model']
+        features = res['features']
 
-    fig = plt.figure(figsize=(14,  12))
-    for i, feature in enumerate(gdf.columns.drop('geometry')):
-        ax = fig.add_subplot(2, 2, i+1, projection=CRS)
-        gdf.plot(ax=ax, column=feature, cmap='viridis', markersize=50, legend=True,
-                legend_kwds={'label': f'{feature} feature importance', 'shrink': 0.7,
-                            'orientation': 'horizontal', 'pad': 0.01},
-                edgecolor='white', linewidth=0.5)
-        AMAZON_BASIN.to_crs(crs=CRS).boundary.plot(ax=ax, color='red', linewidth=1,
-                                zorder=10)
-        ax.set_title(f'{pretty_features.get(feature, feature)} feature importance')
-        ax.set_axis_off()
-        ctx.add_basemap(ax, crs=CRS, source=ctx.providers.Esri.WorldImagery,
-                        attribution='')
+        feature_importances = pd.DataFrame(columns=features + ['x', 'y'])
+        for i, local_model in enumerate(mod.local_models):
+            station_id = mod.station_ids[i]
+            fimp = local_model.feature_importances_
+            x, y = mod.station_coords[i]
+            feature_importances.loc[station_id] = list(fimp) + [x, y]
+
+        gdf = gpd.GeoDataFrame(feature_importances, geometry=gpd.points_from_xy(feature_importances['x'], feature_importances['y']), crs=CRS)
+        # sum doy_sin and doy_cos to get a single feature importance for day of year
+        gdf['doy'] = gdf['doy_sin'] + gdf['doy_cos']
+        gdf = gdf.drop(columns=['doy_sin', 'doy_cos', 'x', 'y'])
+        gdfs.append(gdf)
+
+    n_features = len(gdfs[0].columns.drop('geometry'))
+    if len(gdfs) > 1:
+        # one row per tree model, one column per feature
+        fig = plt.figure(figsize=(4 * n_features, 4 * len(gdfs)))
+        subplot_grid = (len(gdfs), n_features)
+    elif len(features) == 4:
+        fig = plt.figure(figsize=(12, 8))
+        subplot_grid = (2, 2)
+    elif len(features) == 3:
+        fig = plt.figure(figsize=(12, 4))
+        subplot_grid = (1, 3)
+
+    for row, (tree_model, gdf) in enumerate(zip(model_types, gdfs)):
+        prefix = f'{pretty_model_abbr[tree_model]} ' if len(gdfs) > 1 else ''
+        for i, feature in enumerate(gdf.columns.drop('geometry')):
+            ax = fig.add_subplot(*subplot_grid, row * n_features + i + 1, projection=CRS)
+            gdf.plot(ax=ax, column=feature, cmap='viridis', markersize=50, legend=True,
+                    legend_kwds={'label': f'{feature} feature importance', 'shrink': 0.7,
+                                'orientation': 'horizontal', 'pad': 0.01},
+                    edgecolor='white', linewidth=0.5)
+            AMAZON_BASIN.to_crs(crs=CRS).boundary.plot(ax=ax, color='red', linewidth=1,
+                                    zorder=10)
+            ax.set_title(f'{prefix}{PRETTY_FEATURES.get(feature, feature)} feature importance')
+            ax.set_axis_off()
+            ctx.add_basemap(ax, crs=CRS, source=ctx.providers.Esri.WorldImagery,
+                            attribution='')
     fig.tight_layout()
-    fig.savefig(figpath + 'grf_feature_importance_maps.png', dpi=300, bbox_inches='tight')
+    fig.savefig(figpath + f'{model_tag(model_type)}_feature_importance_maps.png', dpi=300, bbox_inches='tight')
 
 
 def plot_feature_response(sdir, final_model_results, model_type="rf"):
@@ -440,8 +520,7 @@ def plot_feature_response(sdir, final_model_results, model_type="rf"):
         fig = plt.figure(figsize=(12, 4))
         axes = fig.subplots(1, 3)
 
-    pretty_features = {'LST': 'land surface temperature', 'elevation': 'elevation',
-                        'doy': 'day of year', 'day': 'day'}
+
 
     ymin = round(min([feature_responses[f]['prediction'].quantile(0.01).min() for f in features]))
     ymax = round(max([feature_responses[f]['prediction'].quantile(0.99).max() for f in features]))
@@ -469,16 +548,16 @@ def plot_feature_response(sdir, final_model_results, model_type="rf"):
         mean_x = np.nanmean(xs, axis=0)
         mean_y = np.nanmean(ys, axis=0)
         ax.plot(mean_x, mean_y, color='orange', lw=2, label=f'MGRF mean response')
-        ax.set_title(f'Feature response for {pretty_features[feature]}')
-        ax.set_xlabel(f'{pretty_features[feature]}')
+        ax.set_title(f'Feature response for {PRETTY_FEATURES[feature]}')
+        ax.set_xlabel(f'{PRETTY_FEATURES[feature]}')
         ax.set_ylabel('Predicted Tmax (°C)')
         ax.grid(alpha=0.3)
         
   
-    fig.savefig(figpath + f'grf_feature_response_{model_type}.png', dpi=300, bbox_inches='tight')
+    fig.savefig(figpath + f'{model_type}_feature_response.png', dpi=300, bbox_inches='tight')
 
 
-def elev_bands_evalution(df, sname):
+def elev_bands_evalution(df, sname, model_type='grf'):
 
     elev = xr.open_zarr(STORAGE_DIR+'elevation/elev_interped_obs.zarr')['elevation'].compute()
     # get elevation percentile bounds
@@ -500,59 +579,107 @@ def elev_bands_evalution(df, sname):
         return met_res
 
     pdf = {}
-    for model in ['pred', 'tmax_pred_zz']:
+    models = plot_models(model_type)
+    for model in models:
         pdf[model] = _elev_bands_evalution(df)
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 10))
     for i, metric in enumerate(['rmse', 'mae', 'r2', 'nmb']):
         ax = axes.flatten()[i]
-        for model_name, model in zip(['grf', 'zz'], ['pred', 'tmax_pred_zz']):
+        for model in models:
             x, y = pdf[model].index, pdf[model][metric]
-            ax.plot(x, y, label=pretty_model[model_name], marker='o', lw=2,
-                    ls='')
+            ax.plot(x, y, label=pretty_model[model], marker='o', lw=2,
+                    ls='', color=_model_colours[model])
         # plot line between pairs of model points for each elevation decile
-        for j in range(len(pdf[model])):
-            ax.plot([pdf['pred'].index[j], pdf['tmax_pred_zz'].index[j]], 
-                    [pdf['pred'][metric].iloc[j], pdf['tmax_pred_zz'][metric].iloc[j]], 
-                    color='grey', alpha=0.5, lw=1)
+        for tree_model in as_list(model_type):
+            for j in range(len(pdf[tree_model])):
+                ax.plot([pdf[tree_model].index[j], pdf['zz'].index[j]],
+                        [pdf[tree_model][metric].iloc[j], pdf['zz'][metric].iloc[j]],
+                        color='grey', alpha=0.5, lw=1)
         ax.set_title(f'{metric.upper()} by elevation decile')
         ax.legend()
         ax.grid(alpha=0.3)
         ax.set_xlabel('Median elevation of decile (m)')
         ax.set_ylabel(metric.upper())
+        # make x scale log
+        ax.set_xscale('log')
     fig.subplots_adjust(hspace=0.3)
-    fig.savefig(figpath + f'grf_elev_bands_evaluation_{sname}.png', dpi=300, bbox_inches='tight')
+    fig.savefig(figpath + f'{model_tag(model_type)}_elev_bands_evaluation_{sname}.png', dpi=300, bbox_inches='tight')
 
 
-def evaluate_grf(sdir, model_type="rf"):
 
-    global LABEL, figpath
-    LABEL = {'rf': 'GRF', 'xgb': 'GXGB'}[model_type]
-    pretty_model['grf'] = pretty_model.get(model_type, pretty_model['grf'])
-    figpath = os.path.join(FIGDIR, 'grf_evaluation', model_type, sdir) + '/'
+def percentile_evaluation_plot(df, model_type='grf'):
+    # bin obs into percentiles and calculate metrics for each percentile bin
+    percentiles = np.arange(0, 101, 10)
+    obs_percentiles = np.percentile(df['obs'], percentiles)
+    obs_bin = pd.cut(df['obs'], bins=obs_percentiles, labels=percentiles[1:], include_lowest=True)
+    # median observed value for each percentile bin (shared by all models)
+    obs_median = df['obs'].groupby(obs_bin, observed=True).median()
+
+    models = plot_models(model_type)
+    metric_names = ['rmse', 'mae', 'nmb']
+    metrics = {model: pd.DataFrame(columns=metric_names) for model in models}
+    for model in models:
+        for p in percentiles[1:]:
+            df_p = df[obs_bin == p]
+            rmse, mae, _, nmb = calc_evaluation_metrics(df_p['obs'], df_p[model])
+            metrics[model].loc[p] = [rmse, mae, nmb]
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 10))
+    for ax, metric in zip(axes, metric_names):
+        for model in models:
+            ax.plot(obs_median.values, metrics[model][metric], marker='o', lw=2,
+                    color=_model_colours[model], label=pretty_model_abbr[model])
+        ax.set_title(f'{metric.upper()} by observed percentile')
+        ax.grid(alpha=0.3)
+        ax.set_xlabel('Median observed value of percentile bin (°C)')
+        ax.set_ylabel(metric.upper())
+        ax.legend()
+    fig.subplots_adjust(hspace=0.4)
+    fig.savefig(figpath + f'{model_tag(model_type)}_percentile_evaluation.png', dpi=300, bbox_inches='tight')
+
+
+def evaluate_grf(sdir, model_type="grf"):
+
+    global figpath
+    figpath = os.path.join(FIGDIR, 'grf_evaluation', model_tag(model_type), sdir) + '/'
     os.makedirs(figpath, exist_ok=True)
-    df = retrieve_pickled_results(sdir=sdir, model_type=model_type)
+    tree_models = as_list(model_type)
+    dfs = [retrieve_pickled_results(sdir=sdir, model_type=m).rename({'pred': m}, axis=1) for m in tree_models]
+    df = pd.concat([dfs[0]] + [d[[m]] for d, m in zip(dfs[1:], tree_models[1:])], axis=1)
     all_obs, meta, _ = get_harmonised_data()
     
-    zz_interped = interpolate_zz_to_stations(meta, recompute=False)
-    df = merge_zz_into_df(df, zz_interped).dropna()
+    zz_interped = interpolate_zz_to_stations(meta, recompute=False) / 10
+    era_interped = xr.open_zarr(STORAGE_DIR+'regridded/era5_t2m_dailymax_interped_obs.zarr')['t2m'] - 273.15
+    df = merge_interped_into_df(df, zz_interped, 'zz').dropna()
+    df = merge_interped_into_df(df, era_interped, 'era').dropna()
     mean_df = get_annual_mean_df(df)
-    evaluation_plot(x=mean_df['obs'], y=mean_df['pred'], title='annual mean',
-                    sfname='grf_eval_annual_mean')
-    evaluation_plot(x=df['obs'], y=df['pred'], title='daily', sfname='grf_eval_daily')
-    evaluation_plot_with_zz(obs=df['obs'], rf_pred=df['pred'], zz_pred=df['tmax_pred_zz'], title='daily with ZZ comparison', sfname='grf_eval_daily_with_zz')
-    evaluation_plot_with_zz(obs=mean_df['obs'], rf_pred=mean_df['pred'], zz_pred=mean_df['tmax_pred_zz'], title='annual mean with ZZ comparison', sfname='grf_eval_annual_mean_with_zz')
-    plot_eval_metrics_maps(df, meta, mean_df)
-    seasonal_evaluation_plot(df)
-    trend_evaluation_plot(df)
-    elev_bands_evalution(df, sname='daily')
-    elev_bands_evalution(mean_df, sname='annual')
+    station_mean_df = df.groupby(level='station_id').mean()
 
-    final_model_results = retrieve_final_model_results(sdir=sdir, model_type=model_type)
-    plot_feature_importance_maps(final_model_results)
-    plot_feature_response(sdir=sdir, final_model_results=final_model_results, model_type=model_type)
+    evaluation_plot_with_others(df, title='Daily T$_{max}$ evaluation', sfname=f'{model_tag(model_type)}_daily_evaluation',
+                                alpha=0.1, model_type=model_type)
+    evaluation_plot_with_others(mean_df, title='Annual mean T$_{max}$ evaluation', sfname=f'{model_tag(model_type)}_annual_mean_evaluation',
+                                alpha=0.5, model_type=model_type)
+    evaluation_plot_with_others(station_mean_df, title='Station mean T$_{max}$ evaluation', sfname=f'{model_tag(model_type)}_station_mean_evaluation',
+                                max_elevation=2000,
+                                alpha=0.8, model_type=model_type)
+    
+    plot_eval_metrics_maps(df, meta, mean_df, model_type)
+    seasonal_evaluation_plot(df, model_type=model_type)
+    trend_evaluation_plot(df, model_type=model_type)
+    elev_bands_evalution(df, sname='daily', model_type=model_type)
+    elev_bands_evalution(mean_df, sname='annual', model_type=model_type)
+    percentile_evaluation_plot(df, model_type=model_type)
+
+    final_model_results = [retrieve_final_model_results(sdir=sdir, model_type=m) for m in tree_models]
+    plot_feature_importance_maps(final_model_results, model_type=model_type)
+    # plot_feature_response resets figpath to the single-model directory
+    for m, res in zip(tree_models, final_model_results):
+        plot_feature_response(sdir=sdir, final_model_results=res, model_type=m)
 
 
 #%% 
 if __name__ == "__main__":
-    evaluate_grf(sdir='gam', model_type='rf')
+    evaluate_grf(sdir='gam_noelev', model_type='xgb')
+    evaluate_grf(sdir='gam_noelev', model_type='grf')
+    evaluate_grf(sdir='gam_noelev', model_type=['grf', 'xgb'])

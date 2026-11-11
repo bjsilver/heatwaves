@@ -18,11 +18,10 @@ from scipy.spatial import cKDTree
 from constants import LST_DIR, STORAGE_DIR, GRF_RESULTS_DIR, ELEV_PATH, TMAX_RECHUNKED_FILE
 from grf_data import get_climatologically_valid_data
 from grf_evaluation import retrieve_final_model_results
-from grf_fit import FEATURES
+from grf_fit import predict_gam_baseline
 from obs_data import define_local_azimuthal_projection
 from ufuncs import get_amazon_basin_mask, _check_coords_match, ensure_match_coords
 
-OUT_DIR = os.path.join(GRF_RESULTS_DIR, 'predictions')
 BLOCK = 256  # LST spatial chunk size
 DAYS = 365  # noleap year = output time chunk
 SHARD = 256  # pixels per accumulation lock
@@ -31,7 +30,6 @@ TIME_FEATURES = {'doy_sin', 'doy_cos', 'day'}
 
 # Fixed runtime configuration for the production script.
 YEARS = list(range(2003, 2021))  # inclusive
-SDIR = 'all_elev'
 MODEL_TYPE = 'rf'
 WORKERS = 70
 CONCURRENT_BLOCKS = 4
@@ -115,7 +113,7 @@ def knn_weights(tree, coords, k, min_weight=0.0):
     Adaptive bisquare weights matching PyGRFBuilder, normalised to sum 1.
     min_weight > 0 drops stations below that normalised weight (approximation).
     """
-    d, idx = tree.query(coords, k=k, workers=-1)
+    d, idx = tree.query(coords, k=k, workers=1)
     d, idx = d.reshape(-1, k), idx.reshape(-1, k)
     h = d[:, -1:] * 1.0000001
     ratio = np.divide(d, h, out=np.zeros_like(d), where=h > 0)
@@ -146,7 +144,7 @@ def forest_predict(rf, X):
     return total / len(estimators)
 
 
-def predict_batch(model, tree, az_xy, lst_pt, elev_p, tfeat, executor,
+def predict_batch(model, tree, az_xy, lst_pt, elev_p, tfeat, features, executor,
                   min_weight=0.0, max_rows=1_000_000):
     """
     az_xy  : (P, 2) projected pixel coords
@@ -172,7 +170,7 @@ def predict_batch(model, tree, az_xy, lst_pt, elev_p, tfeat, executor,
     stations, starts = np.unique(stn, return_index=True)
     bounds = np.append(starts, len(stn))
 
-    out = np.zeros((P, T), dtype=np.float64)
+    out = np.zeros((P, T), dtype=np.float32)
     # Sharded locks: tasks only contend if they touch the same pixel range.
     n_shards = -(-P // SHARD)
     locks = [threading.Lock() for _ in range(n_shards)]
@@ -181,7 +179,7 @@ def predict_batch(model, tree, az_xy, lst_pt, elev_p, tfeat, executor,
 
     def build_X(p):
         cols = []
-        for f in FEATURES:
+        for f in features:
             if f == 'LST':
                 cols.append(lst_pt[p].ravel())
             elif f in STATIC_FEATURES:
@@ -220,8 +218,39 @@ def available_cpus():
     except AttributeError:
         return os.cpu_count()
 
+def inspect_model(model, label):
+    print(f'\n--- MODEL DIAGNOSTICS: {label} ---', flush=True)
 
-def main():
+    print('Number of local models:', len(model.local_models))
+    print('Band width:', model.band_width)
+    print('Predict weighted:', model.predict_weighted)
+    print('Station coordinates:', model.station_coords.shape)
+
+    n_trees = []
+    n_nodes = []
+    n_features = []
+
+    for m in model.local_models:
+        estimators = m.estimators_
+        n_trees.append(len(estimators))
+
+        for tree in estimators:
+            n_nodes.append(tree.tree_.node_count)
+            n_features.append(tree.n_features_in_)
+
+    print('Trees per local model:',
+          min(n_trees), np.median(n_trees), max(n_trees))
+    print('Total trees:', sum(n_trees))
+    print('Total tree nodes:', sum(n_nodes))
+    print('Max tree nodes:', max(n_nodes))
+    print('Features per tree:', set(n_features))
+
+    print('--- END MODEL DIAGNOSTICS ---\n', flush=True)
+
+
+def main(sdir):
+    OUT_DIR = os.path.join(GRF_RESULTS_DIR, 'predictions', sdir)
+
 
     print('Years:', YEARS, '-', YEARS[-1], f'({len(YEARS)})')
     lat, lon, elevation, valid = load_static(YEARS[0])
@@ -240,7 +269,15 @@ def main():
     done_dir = os.path.join(OUT_DIR, f'done_{YEARS[0]}_{YEARS[-1]}')
     os.makedirs(done_dir, exist_ok=True)
 
-    model = retrieve_final_model_results(sdir=SDIR, model_type=MODEL_TYPE)['model']
+    final_model_results = retrieve_final_model_results(sdir=sdir, model_type=MODEL_TYPE)
+    model = final_model_results['model']
+    gam = final_model_results['gam']
+    ref_elev = final_model_results['ref_elev']
+    features = final_model_results['features']
+
+    inspect_model(model, label=f'{sdir} {MODEL_TYPE} {YEARS[0]}-{YEARS[-1]}')
+
+
     if model.kernel != 'adaptive':
         raise ValueError("Requires kernel='adaptive'.")
     for m in model.local_models:
@@ -271,7 +308,7 @@ def main():
         az_xy = np.column_stack([x, y])
         elev_p = elevation.values[rs, cs][vb]
 
-       # Select the current spatial block lazily.
+        # Select the current spatial block lazily.
         lst_block = open_lst().isel(lat=rs, lon=cs)
 
         # Find the local row/column indices of valid pixels.
@@ -291,14 +328,27 @@ def main():
             cols = xr.DataArray(col_idx[s:e], dims="pixel")
 
             lst_batch = lst_block.isel(lat=rows, lon=cols).compute().values
+            
             # Shape: (time, batch_pixels)
 
-            pred[s:e] = predict_batch(
-                model, tree, az_xy[s:e],
+            resid = predict_batch(
+                model, tree, az_xy[s:e], 
                 np.ascontiguousarray(lst_batch.T, dtype=np.float32),
-                elev_p[s:e], tfeat, executor, MIN_WEIGHT
+                elev_p[s:e], tfeat, features, executor, MIN_WEIGHT
             )
 
+            # get the baseline tmax from the gam
+            doys = (np.arange(T) % 365 + 1)[:, None]
+            elevs = elev_p[s:e][None, :]
+
+            doys_2d = np.broadcast_to(doys, (T, e - s))
+            elevs_2d = np.broadcast_to(elevs, (T, e - s))
+
+            baseline = predict_gam_baseline(gam, doys_2d.ravel(), 
+                                            elevs_2d.ravel(), ref_elev)
+            baseline = baseline.reshape(T, e - s)
+            pred[s:e] = resid + baseline.T
+            
         del lst_block
 
         for i in range(len(YEARS)):
@@ -324,4 +374,5 @@ def main():
 
 #%%
 if __name__ == '__main__':
-    main()
+    # main(sdir='gam_noelev')
+    main(sdir='gam')
