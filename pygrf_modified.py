@@ -44,6 +44,7 @@ class PyGRFBuilder:
         base_model="rf",
         model_hyperparameters=None,
         kernel="adaptive",
+        elevation_alpha=0.0,
         train_weighted=True,
         predict_weighted=True,
         random_state=None,
@@ -86,6 +87,16 @@ class PyGRFBuilder:
             Adaptive = use nearest `band_width` stations.
             Fixed = use all stations within `band_width`.
 
+        elevation_alpha : float
+            Weighting factor for elevation distance in the combined
+            distance metric. Elevation and coordinate distances must use
+            the same units.
+            0 = ignore elevation distance
+            1 = elevation distance has equal weight as horizontal distance (i.e. standard Euclidean distance)
+            0-1 = elevation distance has less weight than horizontal distance
+            >1 = elevation distance has more weight than horizontal distance
+            
+
         train_weighted : bool
             Whether local RF training observations receive spatial weights.
 
@@ -105,6 +116,10 @@ class PyGRFBuilder:
             Passed to RandomForestRegressor.
         """
 
+        elevation_alpha = float(elevation_alpha)
+        if not np.isfinite(elevation_alpha) or elevation_alpha < 0:
+            raise ValueError("elevation_alpha must be a finite non-negative number")
+
         self.band_width = band_width
         self.kernel = kernel
         self.train_weighted = train_weighted
@@ -112,14 +127,17 @@ class PyGRFBuilder:
         self.random_state = random_state
         self.n_jobs = n_jobs
         self.n_jobs_models = n_jobs_models
+        self.elevation_alpha = elevation_alpha
         self.base_model = base_model
         self.model_hyperparameters = model_hyperparameters or {}
 
         self.local_models = []
         self.station_coords = None
+        self.station_elevations = None
         self.station_ids = None
         self.station_to_index = None
-        self.distance_matrix = None
+        self.xy_distance_matrix = None
+        self.z_distance_matrix = None
         self.train_station_index = None
         self.X_columns = None
         self.local_observation_indices = []
@@ -159,11 +177,17 @@ class PyGRFBuilder:
         a particular station.
         """
 
-        distances = self.distance_matrix[station_index]
+        xy_distances = self.xy_distance_matrix[station_index]
+        z_distances = self.z_distance_matrix[station_index]
+
+        # calculate a combined distance metric
+        distances  = np.sqrt(
+            xy_distances ** 2 + (self.elevation_alpha * z_distances) ** 2
+        )
 
         if self.kernel == "adaptive":
 
-            k = min(int(self.band_width), len(distances))
+            k = min(int(self.band_width), len(xy_distances))
 
             # Indices of k nearest stations
             neighbour_indices = np.argpartition(
@@ -210,6 +234,7 @@ class PyGRFBuilder:
         X,
         y,
         coords,
+        elevations,
         location_ids=None,
         parallel=None,
     ):
@@ -273,6 +298,9 @@ class PyGRFBuilder:
                 "coords must have shape (n_samples, 2)"
             )
 
+        # add elevations
+        elevations_array = np.asarray(elevations, dtype=float).reshape(-1)
+
         n_samples = len(X_array)
 
         if len(y_array) != n_samples:
@@ -280,6 +308,9 @@ class PyGRFBuilder:
 
         if len(coords_array) != n_samples:
             raise ValueError("X and coords have different numbers of observations")
+
+        if len(elevations_array) != n_samples:
+            raise ValueError("X and elevations have different numbers of observations")
 
         # --------------------------------------------------------------
         # Identify unique stations
@@ -317,11 +348,9 @@ class PyGRFBuilder:
             #
             # We check that a station has one spatial location.
             station_coords = []
-
             for i in range(len(unique_ids)):
 
                 rows = coords_array[station_index == i]
-
                 if not np.allclose(rows, rows[0]):
                     raise ValueError(
                         f"location_id {unique_ids[i]} has multiple "
@@ -332,7 +361,19 @@ class PyGRFBuilder:
 
             station_keys = np.asarray(station_coords)
 
+        station_elevations = []
+        for i in range(len(station_keys)):
+            elev_rows = elevations_array[station_index == i]
+            if not np.allclose(elev_rows, elev_rows[0]):
+                station_id = self.station_ids[i]
+                raise ValueError(
+                    f"location_id {station_id} has multiple "
+                    "different elevations"
+                )
+            station_elevations.append(elev_rows[0])
+
         self.station_coords = station_keys
+        self.station_elevations = np.asarray(station_elevations)
         self.train_station_index = station_index
 
         n_stations = len(self.station_coords)
@@ -349,9 +390,15 @@ class PyGRFBuilder:
         # observation x observation.
         # --------------------------------------------------------------
 
-        self.distance_matrix = distance.cdist(
+        self.xy_distance_matrix = distance.cdist(
             self.station_coords,
             self.station_coords,
+            metric="euclidean"
+        )
+
+        self.z_distance_matrix = distance.cdist(
+            self.station_elevations.reshape(-1, 1),
+            self.station_elevations.reshape(-1, 1),
             metric="euclidean"
         )
 
@@ -498,6 +545,7 @@ class PyGRFBuilder:
         self,
         X,
         coords,
+        elevations,
         parallel=None,
     ):
         """
@@ -532,13 +580,27 @@ class PyGRFBuilder:
                 "coords must have shape (n_predictions, 2)"
             )
 
+        elevations_array = np.asarray(elevations, dtype=float).reshape(-1)
+
         n_predictions = len(X_array)
         n_stations = len(self.local_models)
+        if len(elevations_array) != n_predictions:
+            raise ValueError("X and elevations have different numbers of predictions")
 
-        prediction_distances = distance.cdist(
+        prediction_xy_distances = distance.cdist(
             coords_array,
             self.station_coords,
             metric="euclidean"
+        )
+
+        prediction_z_distances = distance.cdist(
+            elevations_array.reshape(-1, 1),
+            self.station_elevations.reshape(-1, 1),
+            metric="euclidean"
+        )
+
+        prediction_distances = np.sqrt(
+            prediction_xy_distances ** 2 + (self.elevation_alpha * prediction_z_distances) ** 2
         )
 
         # --------------------------------------------------------------

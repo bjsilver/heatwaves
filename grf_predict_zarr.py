@@ -156,7 +156,8 @@ def predict_batch(model, tree, az_xy, lst_pt, elev_p, tfeat, features, executor,
     """
     P, T = lst_pt.shape
     k = min(int(model.band_width), len(model.local_models))
-    idx, w = knn_weights(tree, az_xy, k, min_weight)
+    metric_coords = np.column_stack((az_xy, model.elevation_alpha * elev_p))
+    idx, w = knn_weights(tree, metric_coords, k, min_weight)
     if not model.predict_weighted:
         w = (w > 0) / np.maximum((w > 0).sum(axis=1, keepdims=True), 1)
     keep = w > 0
@@ -271,10 +272,7 @@ def main(sdir):
 
     final_model_results = retrieve_final_model_results(sdir=sdir, model_type=MODEL_TYPE)
     model = final_model_results['model']
-    if 'baseline' in final_model_results:
-        baseline_model = final_model_results['baseline']
-    else:
-        baseline_model = final_model_results['gam']
+    baseline_model = final_model_results['baseline']
     ref_elev = final_model_results['ref_elev']
     features = final_model_results['features']
 
@@ -285,7 +283,11 @@ def main(sdir):
         raise ValueError("Requires kernel='adaptive'.")
     for m in model.local_models:
         m.n_jobs = 1
-    tree = cKDTree(np.asarray(model.station_coords, dtype=np.float64))
+    station_metric_coords = np.column_stack((
+        model.station_coords,
+        model.elevation_alpha * np.asarray(model.station_elevations).reshape(-1),
+    ))
+    tree = cKDTree(np.asarray(station_metric_coords, dtype=np.float64))
 
     az_proj = define_local_azimuthal_projection(recalculate=False)
     tfeat = time_features(YEARS)
@@ -347,8 +349,9 @@ def main(sdir):
             doys_2d = np.broadcast_to(doys, (T, e - s))
             elevs_2d = np.broadcast_to(elevs, (T, e - s))
 
-            baseline = predict_baseline(baseline_model, doys_2d.ravel(),
-                                        elevs_2d.ravel(), ref_elev)
+            baseline = predict_baseline(
+                baseline_model, elevs_2d.ravel(), ref_elev
+            )
             baseline = baseline.reshape(T, e - s)
             pred[s:e] = resid + baseline.T
             
@@ -377,5 +380,4 @@ def main(sdir):
 
 #%%
 if __name__ == '__main__':
-    # main(sdir='gam_noelev')
-    main(sdir='gam')
+    main(sdir='elev_weighted')

@@ -643,8 +643,8 @@ def evaluate_grf(sdir, model_type="rf"):
     """Evaluate saved cross-validation and final-model results.
 
     Select the same ``sdir`` and ``model_type`` used by ``fit_evaluate_grf``.
-    Fold predictions already include either the GAM or linear baseline, so the
-    same evaluation works for both. Feature-response plots show tree residuals.
+    Fold predictions include the fitted linear lapse-rate baseline.
+    Feature-response plots show tree residuals.
     """
 
     global figpath
@@ -686,6 +686,4 @@ def evaluate_grf(sdir, model_type="rf"):
 
 #%% 
 if __name__ == "__main__":
-    evaluate_grf(sdir='linear_noelev', model_type='rf')
-    # evaluate_grf(sdir='gam_noelev', model_type='rf')
-    # evaluate_grf(sdir='gam_noelev', model_type=['rf', 'xgb'])
+    evaluate_grf(sdir='linear_noelev', model_type='xgb')

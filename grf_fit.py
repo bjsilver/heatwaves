@@ -6,12 +6,11 @@ import pandas as pd
 import pickle as pkl
 from sklearn.utils.parallel import Parallel
 from grf_data import get_climatologically_valid_data
-from sklearn.model_selection import LeaveOneOut, KFold
+from sklearn.model_selection import LeaveOneOut
 from obs_data import define_local_azimuthal_projection
 from ufuncs import get_amazon_basin_mask
 import geopandas as gpd
 import numpy as np
-from pygam import LinearGAM, s, f
 from scipy.stats import theilslopes
 
 
@@ -19,61 +18,6 @@ az_crs = define_local_azimuthal_projection(recalculate=False)
 AMAZON_BASIN = get_amazon_basin_mask(buffer_km=0)['vector'].to_crs(az_crs)
 N_JOBS_MODELS = 70
 RF_FEATURES = ['LST', 'doy_sin', 'doy_cos', 'day']
-DEFAULT_GAM_PARAMS = {
-    'n_splines': 24, 'seasonal_lam': 0.01, 'lapse_lam': 0.01, 'station_lam': 1000,
-}
-
-
-def fit_gam(df, n_splines=DEFAULT_GAM_PARAMS['n_splines'],
-            seasonal_lam=DEFAULT_GAM_PARAMS['seasonal_lam'],
-            lapse_lam=DEFAULT_GAM_PARAMS['lapse_lam'],
-            station_lam=DEFAULT_GAM_PARAMS['station_lam']):
-    gdf = df.copy().dropna()
-    gdf = gdf.reset_index()
-
-    gdf = gdf.drop(['datetime', 'geometry'], axis=1).groupby(['station_id', 'doy']).mean()
-    gdf = gdf.reset_index()
-
-    # centre elevation and convert to km
-    ref_elev = gdf['elevation'].median()
-    gdf['elev_c_km'] = (gdf['elevation'] - ref_elev) / 1000.0
-
-    gdf["station_code"] = (
-        gdf["station_id"].astype("category").cat.codes
-    )
-    X = gdf[['doy', 'elev_c_km', 'station_code']].to_numpy()
-    y = gdf['tmax'].to_numpy()
-
-    # Smooth seasonal baseline
-    seasonal = s(
-        0,
-        n_splines=n_splines,
-        basis="cp",
-        edge_knots=[0.5, 365.5],
-        lam=seasonal_lam,
-    )
-
-    # Seasonal lapse rate: elevation × smooth function of DOY
-    seasonal_lapse = s(
-        0,
-        by=1,
-        n_splines=n_splines,
-        basis="cp",
-        edge_knots=[0.5, 365.5],
-        lam=lapse_lam,
-    )
-
-    # Station effects account for persistent differences
-    # in mean temperature between stations.
-    station_effect = f(2, lam=station_lam)
-
-    gam_seasonal = LinearGAM(
-        seasonal + seasonal_lapse + station_effect,
-        fit_intercept=False,
-    ).fit(X, y)
-
-    return gam_seasonal, ref_elev
-
 def default_model_params(model_type):
     if model_type == "rf":
         model_hyperparameters = {
@@ -85,6 +29,7 @@ def default_model_params(model_type):
             "min_samples_split": 6,
         }
         band_width = 27
+        elevation_alpha = 1.0
     elif model_type == "xgb":
         model_hyperparameters = {
             "n_estimators": 574,
@@ -95,32 +40,38 @@ def default_model_params(model_type):
             "tree_method": "hist",
         }
         band_width = 17
+        elevation_alpha = 1.0
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
-    return {"band_width": band_width, "model_hyperparameters": model_hyperparameters}
+    return {"band_width": band_width, 
+            "elevation_alpha": elevation_alpha,
+            "model_hyperparameters": model_hyperparameters}
 
 
 def fit_model(train_stations, model_type="rf", parallel=None,
-              band_width=None, model_hyperparameters=None):
+              band_width=None, model_hyperparameters=None, elevation_alpha=None):
     y_train = train_stations['tmax_resid'].astype(float).values.reshape(-1, 1)
     X_train = train_stations[RF_FEATURES].values
     coords_train = train_stations[['easting', 'northing']].values
+    elevs_train = train_stations['elevation'].values.reshape(-1, 1)
 
     defaults = default_model_params(model_type)
     if band_width is None:
         band_width = defaults["band_width"]
+    if elevation_alpha is None:
+        elevation_alpha = defaults["elevation_alpha"]
     if model_hyperparameters is None:
         model_hyperparameters = defaults["model_hyperparameters"]
 
     model = PyGRFBuilder(
-            adaptive="adaptive",
+            kernel="adaptive",
             band_width=band_width,
             base_model=model_type,
+            elevation_alpha=elevation_alpha,
             model_hyperparameters=model_hyperparameters,
             train_weighted=True,
             predict_weighted=True,
-            bootstrap=True,
             random_state=42,
             n_jobs=4,
             n_jobs_models=N_JOBS_MODELS,
@@ -128,7 +79,8 @@ def fit_model(train_stations, model_type="rf", parallel=None,
 
     station_ids = train_stations.index.get_level_values('station_id').values
 
-    model.fit(X_train, y_train, coords_train, location_ids=station_ids, parallel=parallel)
+    model.fit(X_train, y_train, coords_train, elevations=elevs_train, 
+              location_ids=station_ids, parallel=parallel)
     
     return model
 
@@ -209,7 +161,12 @@ def test_feature_partial_dependencies(train_stations, model, parallel=None, feat
         # reshape to combine first three dimensions into one, so that we can predict all samples at once
         X_test_reshaped = X_test.reshape(-1, X_test.shape[-1])
         coords_test = X_test_reshaped[:, -2:]
-        predictions = model.predict(X_test_reshaped[:, :-2], coords_test, parallel=parallel)
+        elevations_test = np.repeat(
+                model.station_elevations,
+                n_samples * n_intervals
+            ).reshape(-1, 1)
+        
+        predictions = model.predict(X_test_reshaped[:, :-2], coords_test, elevations=elevations_test, parallel=parallel)
 
         # reshape predictions back into (nstations, n_samples, n_intervals)
         predictions = predictions.reshape(X_test.shape[0], X_test.shape[1], X_test.shape[2])
@@ -240,7 +197,11 @@ def test_feature_partial_dependencies(train_stations, model, parallel=None, feat
 
     X_test_doy_reshaped = X_test_doy.reshape(-1, X_test_doy.shape[-1])
     coords_test_doy = X_test_doy_reshaped[:, -2:]
-    predictions_doy = model.predict(X_test_doy_reshaped[:, :-2], coords_test_doy, parallel=parallel)
+    elevations_test_doy = np.repeat(
+                model.station_elevations,
+                n_samples * n_intervals
+            ).reshape(-1, 1)
+    predictions_doy = model.predict(X_test_doy_reshaped[:, :-2], coords_test_doy, elevations=elevations_test_doy, parallel=parallel)
     predictions_doy = predictions_doy.reshape(X_test_doy.shape[0], X_test_doy.shape[1], X_test_doy.shape[2])
     predictions_doy_mean = predictions_doy.mean(axis=1)
 
@@ -251,26 +212,6 @@ def test_feature_partial_dependencies(train_stations, model, parallel=None, feat
     feature_responses['doy'].index.name = 'doy'
 
     return feature_responses
-
-
-def predict_gam_baseline(gam, doy, elevation, ref_elev):
-    """
-    Predict the smooth seasonal climatology plus elevation effect,
-    excluding the station-specific factor effect.
-    """
-    doy = np.asarray(doy)
-    elevation = np.asarray(elevation)
-
-    X = np.column_stack([
-        doy,
-        (elevation - ref_elev) / 1000.0,
-        np.zeros(len(doy)),  # Ignored by the two smooth terms
-    ])
-
-    seasonal = gam.partial_dependence(term=0, X=X)
-    elevation_effect = gam.partial_dependence(term=1, X=X)
-
-    return np.asarray(seasonal + elevation_effect).reshape(-1)
 
 
 def fit_linear_lapse(df):
@@ -293,38 +234,30 @@ def fit_linear_lapse(df):
     }, ref_elev
 
 
-def predict_baseline(baseline, doy, elevation, ref_elev):
-    """Predict either a GAM baseline or a constant global linear lapse rate."""
-    if isinstance(baseline, dict):
-        if baseline.get('type') != 'linear':
-            raise ValueError(f"Unknown baseline type: {baseline.get('type')!r}")
-        return (
-            baseline['intercept']
-            + baseline['slope_per_km'] * (np.asarray(elevation) - ref_elev) / 1000.0
-        ).reshape(-1)
-    return predict_gam_baseline(baseline, doy, elevation, ref_elev)
+def predict_baseline(baseline, elevation, ref_elev):
+    """Predict a constant global linear lapse-rate baseline."""
+    if baseline.get('type') != 'linear':
+        raise ValueError(f"Unknown baseline type: {baseline.get('type')!r}")
+    return (
+        baseline['intercept']
+        + baseline['slope_per_km'] * (np.asarray(elevation) - ref_elev) / 1000.0
+    ).reshape(-1)
 
 
-def predict_tmax(
-    df, model, gam, ref_elev, parallel=None
-):
+def predict_tmax(df, model, baseline, ref_elev, parallel=None):
     pdf = pd.DataFrame(index=df.index, columns=['obs', 'pred'])
 
     # Predict the GRF residual
     X_test = df[RF_FEATURES].values
     coords_test = df[['easting', 'northing']].values
+    elevs_test = df['elevation'].values.reshape(-1, 1)
     
     resid_pred = np.asarray(
-        model.predict(X_test, coords_test, parallel=parallel)
+        model.predict(X_test, coords_test, elevations=elevs_test, parallel=parallel)
     ).reshape(-1)
 
     # Predict the baseline without station-specific effects.
-    baseline_pred = predict_baseline(
-        gam,
-        df['doy'],
-        df['elevation'],
-        ref_elev,
-    )
+    baseline_pred = predict_baseline(baseline, df['elevation'], ref_elev)
 
     # Reconstruct Tmax
     pdf['obs'] = df['tmax'].to_numpy()
@@ -332,43 +265,17 @@ def predict_tmax(
 
     return pdf
     
-def fit_gam_and_calculate_residuals(train_stations, gam_params=None):
-    """Fit the GAM baseline and calculate Tmax residuals."""
-
-    gam, ref_elev = fit_gam(train_stations, **(gam_params or {}))
-
-    baseline = predict_gam_baseline(
-        gam,
-        train_stations['doy'],
-        train_stations['elevation'],
-        ref_elev,
-    )
-
-    train_stations = train_stations.copy()
-    train_stations['tmax_resid'] = (
-        train_stations['tmax'].to_numpy() - baseline
-    )
-
-    return train_stations, gam, ref_elev
-
-
-def fit_baseline_and_calculate_residuals(train_stations, baseline_type="gam", gam_params=None):
-    """Fit the selected baseline on training stations and calculate residuals."""
-    if baseline_type == "gam":
-        return fit_gam_and_calculate_residuals(train_stations, gam_params)
-    if baseline_type != "linear":
-        raise ValueError(f"Unknown baseline_type: {baseline_type!r}")
-    if gam_params is not None:
-        raise ValueError("gam_params cannot be used with the linear baseline.")
+def fit_baseline_and_calculate_residuals(train_stations):
+    """Fit a robust linear lapse-rate baseline and calculate residuals."""
     baseline, ref_elev = fit_linear_lapse(train_stations)
-    fitted = predict_baseline(baseline, train_stations['doy'], train_stations['elevation'], ref_elev)
+    fitted = predict_baseline(baseline, train_stations['elevation'], ref_elev)
     train_stations = train_stations.copy()
     train_stations['tmax_resid'] = train_stations['tmax'].to_numpy() - fitted
     return train_stations, baseline, ref_elev
 
 
 def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None,
-                           gam_params=None, model_params=None, baseline_type="gam"):
+                           model_params=None):
     coord_df = rfd.groupby('station_id')['geometry'].first()
     stations_in_basin = coord_df[coord_df.geometry.within(AMAZON_BASIN.geometry.iloc[0])].index
     stations_in_basin = rfd.loc[stations_in_basin]
@@ -387,10 +294,9 @@ def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None,
         print(f"Fold {fold + 1}/{n_splits}: test station {unique_basin_ids[test_idx][0]} ({len(test_stations):,} obs), {len(train_stations):,} training obs...", flush=True)
         predictions = pd.DataFrame(index=test_stations.index, columns=['obs', 'pred'])  
         
-        train_stations, gam, ref_elev = fit_baseline_and_calculate_residuals(
-            train_stations, baseline_type=baseline_type, gam_params=gam_params
+        train_stations, baseline, ref_elev = fit_baseline_and_calculate_residuals(
+            train_stations
         )
-
 
         model = fit_model(
             train_stations,
@@ -400,7 +306,7 @@ def kfold_cross_validation(rfd, sdir, model_type="rf", parallel=None,
         )
 
         predictions = predict_tmax(
-            test_stations, model, gam, ref_elev, parallel=parallel
+            test_stations, model, baseline, ref_elev, parallel=parallel
         )
         
         rmse = np.sqrt(np.mean((predictions['obs'] - predictions['pred']) ** 2))
@@ -419,8 +325,7 @@ def add_aux_time_features(rfd):
     rfd['day'] = (datetimes - datetimes.min()).days
     return rfd
 
-def fit_evaluate_grf(df, sdir, model_type="rf", gam_params=None, model_params=None,
-                     baseline_type="gam"):
+def fit_evaluate_grf(df, sdir, model_type="rf", model_params=None):
 
     rfd = df.copy()
     
@@ -437,23 +342,18 @@ def fit_evaluate_grf(df, sdir, model_type="rf", gam_params=None, model_params=No
     # One persistent thread pool is reused for every fold and the final fit.
     with Parallel(n_jobs=N_JOBS_MODELS, backend="threading") as parallel:
         kfold_cross_validation(rfd, sdir, model_type=model_type, parallel=parallel,
-                               gam_params=gam_params, model_params=model_params,
-                               baseline_type=baseline_type)
+                               model_params=model_params)
         print("Cross-validation complete; fitting final model on all stations...")
 
         # train final model on all data
-        rfd, gam, ref_elev = fit_baseline_and_calculate_residuals(
-            rfd, baseline_type=baseline_type, gam_params=gam_params
-        )
+        rfd, baseline, ref_elev = fit_baseline_and_calculate_residuals(rfd)
         final_model = fit_model(rfd, model_type=model_type, parallel=parallel,
                                 **(model_params or {}))
         feature_responses = test_feature_partial_dependencies(rfd, final_model, parallel)
 
     final_model_results = {'model': final_model, 'feature_responses': feature_responses,
-                           'baseline': gam, 'baseline_type': baseline_type,
+                           'baseline': baseline,
                            'ref_elev': ref_elev, 'features': RF_FEATURES}
-    if baseline_type == "gam":
-        final_model_results['gam'] = gam
     spath = os.path.join(GRF_RESULTS_DIR, f'{model_type}/{sdir}/grf_final_model.pkl')
     # ensure path exists
     os.makedirs(os.path.dirname(spath), exist_ok=True)
@@ -474,6 +374,5 @@ if __name__ == '__main__':
         lst_correlation_threshold=-np.inf,
         elevation_threshold=np.inf
     )
-    fit_evaluate_grf(df, sdir='linear_noelev', model_type="xgb", 
-                     baseline_type="linear")
+    fit_evaluate_grf(df, sdir='elev_weighted', model_type="xgb")
 

@@ -13,12 +13,11 @@ import grf_fit
 
 
 @pytest.mark.parametrize("model_type", ["rf", "xgb"])
-@pytest.mark.parametrize("baseline_type", ["linear", "gam"])
-def test_evaluate_saved_baselines(monkeypatch, tmp_path, model_type, baseline_type):
+def test_evaluate_saved_linear_baseline(monkeypatch, tmp_path, model_type):
     monkeypatch.setattr(grf_fit, "GRF_RESULTS_DIR", str(tmp_path))
     monkeypatch.setattr(grf_evaluation, "GRF_RESULTS_DIR", str(tmp_path) + "/")
     monkeypatch.setattr(grf_evaluation, "FIGDIR", str(tmp_path))
-    sdir = baseline_type + "_test"
+    sdir = "linear_test"
     dates = pd.date_range("2020-01-01", periods=5)
     index = pd.MultiIndex.from_product([["s1"], dates], names=["station_id", "datetime"])
     predictions = pd.DataFrame({"obs": [20, 21, 22, 23, 24],
@@ -30,12 +29,7 @@ def test_evaluate_saved_baselines(monkeypatch, tmp_path, model_type, baseline_ty
     result_dir = tmp_path / model_type / sdir
     final = {"model": model, "features": list(grf_fit.RF_FEATURES),
              "feature_responses": {}, "ref_elev": 100}
-    if baseline_type == "linear":
-        final.update(baseline_type="linear", baseline={
-            "type": "linear", "intercept": 25, "slope_per_km": -6,
-        })
-    else:
-        final["gam"] = "legacy GAM"
+    final["baseline"] = {"type": "linear", "intercept": 25, "slope_per_km": -6}
     with (result_dir / "grf_final_model.pkl").open("wb") as file:
         pickle.dump(final, file)
 
@@ -48,10 +42,7 @@ def test_evaluate_saved_baselines(monkeypatch, tmp_path, model_type, baseline_ty
         )
     loaded = grf_evaluation.retrieve_final_model_results(sdir, model_type)
     assert loaded["features"] == grf_fit.RF_FEATURES
-    if baseline_type == "linear":
-        assert loaded["baseline"]["type"] == "linear"
-    else:
-        assert loaded["gam"] == "legacy GAM"
+    assert loaded["baseline"]["type"] == "linear"
 
     comparison = predictions.rename(columns={"pred": model_type})
     comparison["era"] = comparison["obs"] + 0.5
