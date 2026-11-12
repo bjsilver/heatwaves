@@ -77,23 +77,24 @@ def fit_gam(df, n_splines=DEFAULT_GAM_PARAMS['n_splines'],
 def default_model_params(model_type):
     if model_type == "rf":
         model_hyperparameters = {
-            "n_estimators": 40,
-            "min_samples_leaf": 13,
-            "max_depth": 28,
+            "n_estimators": 26,
+            "min_samples_leaf": 2,
+            "max_depth": 30,
             "max_features": 0.3,
             "bootstrap": True,
-        }
-        band_width = 40
-    elif model_type == "xgb":
-        model_hyperparameters = {
-            "n_estimators": 487,
-            "max_depth": 8,
-            "learning_rate": 0.129,
-            "subsample": 0.69,
-            "colsample_bytree": 0.8,
-            "tree_method": "hist",
+            "min_samples_split": 6,
         }
         band_width = 27
+    elif model_type == "xgb":
+        model_hyperparameters = {
+            "n_estimators": 574,
+            "max_depth": 8,
+            "learning_rate": 0.3,
+            "subsample": 1.0,
+            "colsample_bytree": 0.5,
+            "tree_method": "hist",
+        }
+        band_width = 17
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
@@ -473,5 +474,6 @@ if __name__ == '__main__':
         lst_correlation_threshold=-np.inf,
         elevation_threshold=np.inf
     )
-    fit_evaluate_grf(df, sdir='linear_noelev', model_type="rf", baseline_type="linear")
+    fit_evaluate_grf(df, sdir='linear_noelev', model_type="xgb", 
+                     baseline_type="linear")
 

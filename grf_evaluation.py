@@ -24,13 +24,13 @@ figpath = FIGDIR + 'grf_evaluation/'
 os.makedirs(figpath, exist_ok=True)
 
 
-pretty_model = {'grf': 'Geographical random forest', 'zz': 'Zhang+Zhou',
+pretty_model = {'rf': 'Geographical random forest', 'zz': 'Zhang+Zhou',
                 'xgb': 'Geographical XGBoost', 'era': 'ERA5'}
 
-pretty_model_abbr = {'grf': 'GRF', 'zz': 'ZZ', 'xgb': 'XGB', 'era': 'ERA5'}
-_model_colours = {'grf': 'darkorange', 'zz': 'blue', 'era': 'green', 'xgb': 'purple'}
+pretty_model_abbr = {'rf': 'GRF', 'zz': 'ZZ', 'xgb': 'XGB', 'era': 'ERA5'}
+_model_colours = {'rf': 'darkorange', 'zz': 'blue', 'era': 'green', 'xgb': 'purple'}
 
-# model_type can be a single tree model ('grf') or a list of them (['grf', 'xgb'])
+# model_type selects the results directory: 'rf' or 'xgb' for current fits.
 def as_list(model_type):
     return [model_type] if isinstance(model_type, str) else list(model_type)
 
@@ -194,7 +194,7 @@ def merge_interped_into_df(df, interped, name):
 
 def evaluation_plot_with_others(df, title, sfname, alpha, dpi=150,
                                 text_loc=(0.05, 0.95),
-                                max_elevation=np.inf, model_type='grf'):
+                                max_elevation=np.inf, model_type='rf'):
 
 
     if max_elevation is not np.inf:
@@ -301,7 +301,7 @@ def plot_eval_metrics_maps(df, meta, mean_df, model_type):
         plot_eval_metrics_map(mean_df, meta, metric, suptitle=r'Annual mean T$\mathrm{_{max}}$ evaluation map',
                             spath_prefix='annual_mean', model_type=model_type)
 
-def seasonal_evaluation_plot(df, model_type='grf'):
+def seasonal_evaluation_plot(df, model_type='rf'):
     df = df.copy()
     # drop all leap days
     df = df[~((df.index.get_level_values('datetime').month == 2) & (df.index.get_level_values('datetime').day == 29))]
@@ -356,7 +356,7 @@ def seasonal_evaluation_plot(df, model_type='grf'):
     fig.tight_layout()
     fig.savefig(figpath + f'{model_tag(model_type)}_seasonal_evaluation.png', dpi=300, bbox_inches='tight')
 
-def trend_evaluation_plot(df, model_type='grf'):
+def trend_evaluation_plot(df, model_type='rf'):
     df = df.copy()
     tdf = df.reset_index().set_index('datetime')
     tdf = tdf.groupby('station_id').resample('YS').mean().reset_index()
@@ -448,7 +448,7 @@ def plot_feature_importance(results):
 
 
 
-def plot_feature_importance_maps(results, model_type='grf'):
+def plot_feature_importance_maps(results, model_type='rf'):
     # results is a list with one final-model result per tree model in model_type
     model_types = as_list(model_type)
     gdfs = []
@@ -507,7 +507,7 @@ def plot_feature_response(sdir, final_model_results, model_type="rf"):
 
 
     feature_responses = final_model_results['feature_responses']
-    features = final_model_results['features']
+    features = list(final_model_results['features'])
     if 'doy_sin' in features and 'doy_cos' in features:
         features.remove('doy_sin')
         features.remove('doy_cos')
@@ -550,14 +550,14 @@ def plot_feature_response(sdir, final_model_results, model_type="rf"):
         ax.plot(mean_x, mean_y, color='orange', lw=2, label=f'MGRF mean response')
         ax.set_title(f'Feature response for {PRETTY_FEATURES[feature]}')
         ax.set_xlabel(f'{PRETTY_FEATURES[feature]}')
-        ax.set_ylabel('Predicted Tmax (°C)')
+        ax.set_ylabel('Predicted Tmax residual (°C)')
         ax.grid(alpha=0.3)
         
   
     fig.savefig(figpath + f'{model_type}_feature_response.png', dpi=300, bbox_inches='tight')
 
 
-def elev_bands_evalution(df, sname, model_type='grf'):
+def elev_bands_evalution(df, sname, model_type='rf'):
 
     elev = xr.open_zarr(STORAGE_DIR+'elevation/elev_interped_obs.zarr')['elevation'].compute()
     # get elevation percentile bounds
@@ -608,7 +608,7 @@ def elev_bands_evalution(df, sname, model_type='grf'):
 
 
 
-def percentile_evaluation_plot(df, model_type='grf'):
+def percentile_evaluation_plot(df, model_type='rf'):
     # bin obs into percentiles and calculate metrics for each percentile bin
     percentiles = np.arange(0, 101, 10)
     obs_percentiles = np.percentile(df['obs'], percentiles)
@@ -639,7 +639,13 @@ def percentile_evaluation_plot(df, model_type='grf'):
     fig.savefig(figpath + f'{model_tag(model_type)}_percentile_evaluation.png', dpi=300, bbox_inches='tight')
 
 
-def evaluate_grf(sdir, model_type="grf"):
+def evaluate_grf(sdir, model_type="rf"):
+    """Evaluate saved cross-validation and final-model results.
+
+    Select the same ``sdir`` and ``model_type`` used by ``fit_evaluate_grf``.
+    Fold predictions already include either the GAM or linear baseline, so the
+    same evaluation works for both. Feature-response plots show tree residuals.
+    """
 
     global figpath
     figpath = os.path.join(FIGDIR, 'grf_evaluation', model_tag(model_type), sdir) + '/'
@@ -680,6 +686,6 @@ def evaluate_grf(sdir, model_type="grf"):
 
 #%% 
 if __name__ == "__main__":
-    evaluate_grf(sdir='gam_noelev', model_type='xgb')
-    evaluate_grf(sdir='gam_noelev', model_type='grf')
-    evaluate_grf(sdir='gam_noelev', model_type=['grf', 'xgb'])
+    evaluate_grf(sdir='linear_noelev', model_type='rf')
+    # evaluate_grf(sdir='gam_noelev', model_type='rf')
+    # evaluate_grf(sdir='gam_noelev', model_type=['rf', 'xgb'])

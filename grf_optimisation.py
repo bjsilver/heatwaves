@@ -35,7 +35,7 @@ N_FOLDS = 10
 TIME_STRIDE = 1
 SEED = 0
 INIT_POINTS = 25
-N_ITER = 100
+N_ITER = 400
 RF_PBOUNDS = {
     "band_width": (10, 80),
     "n_estimators": (20, 60),
@@ -358,10 +358,10 @@ def run_optimization(
     print(f"Results CSV: {out_csv}")
 
 
-def main():
-    run_optimization(model_type="rf", baseline_type="linear")
+    # run_optimization(model_type="xgb", baseline_type="linear")
+#%%
+if __name__ == "__main__":
     run_optimization(model_type="xgb", baseline_type="linear")
-
 
 #%% visualise results
 def load_results(model_type, tune, baseline_type="gam"):
@@ -393,8 +393,29 @@ def visualize_results(model_type="xgb", tune="both", baseline_type="gam"):
     print(params.corrwith(metrics['rmse']).sort_values(ascending=False))
     comp_plot(metric='rmse', param='band_width', metrics=metrics, params=params)
 
+    print_best_results(df)
 
-#%%
-if __name__ == "__main__":
-    main()
-    visualize_results(model_type="xgb", baseline_type="linear")
+def print_best_results(df):
+    best_row = df.loc[df['rmse'].idxmin()]
+    print("Best results:")
+    print(f"Model type: {best_row['model_type']}")
+    print(f"Baseline type: {best_row.get('baseline_type', 'gam')}")
+    print(f"RMSE: {best_row['rmse']:.4f}")
+    print(f"MAE: {best_row['mae']:.4f}")
+    print(f"Bias: {best_row['bias']:.4f}")
+    print(f"R2: {best_row['r2']:.4f}")
+    print(f"Mean fold RMSE: {best_row['mean_fold_rmse']:.4f}")
+    print(f"Worst fold RMSE: {best_row['worst_fold_rmse']:.4f}")
+    print(f"Number of test observations: {int(best_row['n_test_obs'])}")
+
+    # print the best hyperparameters
+    model_params = {k: best_row[k] for k in PARAMS[best_row['model_type']]['params']}
+    if best_row.get('baseline_type', 'gam') == 'gam':
+        gam_params = {k: best_row[k] for k in PARAMS[best_row['model_type']]['log_params']}
+        print(f"GAM parameters: {gam_params}")
+    # pretty print the model parameters
+    for k, v in model_params.items():
+        print(f"{k}: {v}")
+
+df = load_results(model_type="xgb", tune="both", baseline_type="linear")
+print_best_results(df)
