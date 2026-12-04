@@ -1,9 +1,11 @@
 """
-Predict tmax with the final GRF on the full LST grid, a single zarr
+Predict tmax with the final geographical RF or XGBoost model on the full LST grid, a single zarr
 (time, lat, lon), chunked (365, 256, 256), NaN outside the Amazon basin.
 
 This script runs with fixed configuration values defined at the top of the
 module instead of argparse flags.
+RF output remains under predictions/<sdir>; XGBoost output and completion
+markers are kept separately under predictions/<sdir>/xgb.
 """
 #%%
 import os
@@ -40,8 +42,8 @@ BLOCK_STOP = None
 INIT_ONLY = False
 OVERWRITE = False
 
-def open_lst():
-    return xr.open_zarr(LST_DIR + 'regridded_rechunked.zarr')['LST'] / 10
+def open_lst_day():
+    return xr.open_zarr(LST_DIR + 'day/regridded_rechunked.zarr')['LST'] / 10
 
 
 def load_static(year):
@@ -128,16 +130,15 @@ def knn_weights(tree, coords, k, min_weight=0.0):
     return idx.astype(np.int32), w
 
 
-def forest_predict(rf, X):
+def local_model_predict(model, X):
     """
-    Mean of the trees' predictions. Equivalent to RandomForestRegressor.predict
-    for single-output forests but without its per-call joblib machinery, which
-    adds overhead and emits warnings when called from many threads.
+    Predict with a local model. For single-output random forests, average the
+    trees directly to avoid per-call joblib overhead from multiple threads.
     X must be C-contiguous float32.
     """
-    estimators = getattr(rf, 'estimators_', None)
-    if estimators is None or getattr(rf, 'n_outputs_', 1) != 1:
-        return rf.predict(X)
+    estimators = getattr(model, 'estimators_', None)
+    if estimators is None or getattr(model, 'n_outputs_', 1) != 1:
+        return model.predict(X)
     total = np.zeros(len(X), dtype=np.float64)
     for tree in estimators:
         total += tree.predict(X, check_input=False)
@@ -181,7 +182,7 @@ def predict_batch(model, tree, az_xy, lst_pt, elev_p, tfeat, features, executor,
     def build_X(p):
         cols = []
         for f in features:
-            if f == 'LST':
+            if f == 'LST_day':
                 cols.append(lst_pt[p].ravel())
             elif f in STATIC_FEATURES:
                 cols.append(np.repeat(elev_p[p], T))
@@ -193,7 +194,7 @@ def predict_batch(model, tree, az_xy, lst_pt, elev_p, tfeat, features, executor,
 
     def task(j, a, b):
         p, wj = pix[a:b], wts[a:b]
-        pred = forest_predict(model.local_models[stations[j]], build_X(p)).reshape(len(p), T)
+        pred = local_model_predict(model.local_models[stations[j]], build_X(p)).reshape(len(p), T)
         pred *= wj[:, None]
         cuts = np.searchsorted(p, shard_edges)
         for i in range(n_shards):
@@ -219,13 +220,21 @@ def available_cpus():
     except AttributeError:
         return os.cpu_count()
 
-def inspect_model(model, label):
+def inspect_model(model, label, model_type):
     print(f'\n--- MODEL DIAGNOSTICS: {label} ---', flush=True)
 
     print('Number of local models:', len(model.local_models))
     print('Band width:', model.band_width)
     print('Predict weighted:', model.predict_weighted)
     print('Station coordinates:', model.station_coords.shape)
+
+    if model_type == 'xgb':
+        rounds = [m.get_booster().num_boosted_rounds() for m in model.local_models]
+        print('Boosting rounds per local model:',
+              min(rounds), np.median(rounds), max(rounds))
+        print('Features per local model:', {m.n_features_in_ for m in model.local_models})
+        print('--- END MODEL DIAGNOSTICS ---\n', flush=True)
+        return
 
     n_trees = []
     n_nodes = []
@@ -249,8 +258,12 @@ def inspect_model(model, label):
     print('--- END MODEL DIAGNOSTICS ---\n', flush=True)
 
 
-def main(sdir):
+def main(sdir, model_type='rf'):
+    if model_type not in ('rf', 'xgb'):
+        raise ValueError("model_type must be 'rf' or 'xgb'.")
     OUT_DIR = os.path.join(GRF_RESULTS_DIR, 'predictions', sdir)
+    if model_type == 'xgb':
+        OUT_DIR = os.path.join(OUT_DIR, 'xgb')
 
 
     print('Years:', YEARS, '-', YEARS[-1], f'({len(YEARS)})')
@@ -261,28 +274,35 @@ def main(sdir):
 
     os.makedirs(OUT_DIR, exist_ok=True)
     out_path = os.path.join(OUT_DIR, f'grf_tmax_{YEARS[0]}_{YEARS[-1]}.zarr')
+    done_dir = os.path.join(OUT_DIR, f'done_{YEARS[0]}_{YEARS[-1]}')
     if OVERWRITE or not os.path.exists(out_path):
         init_store(out_path, YEARS, lat, lon)
+        for b in range(nblocks):
+            marker = os.path.join(done_dir, str(b))
+            if os.path.exists(marker):
+                os.remove(marker)
         print('Initialised', out_path)
     if INIT_ONLY:
         return
 
-    done_dir = os.path.join(OUT_DIR, f'done_{YEARS[0]}_{YEARS[-1]}')
     os.makedirs(done_dir, exist_ok=True)
 
-    final_model_results = retrieve_final_model_results(sdir=sdir, model_type=MODEL_TYPE)
+    final_model_results = retrieve_final_model_results(sdir=sdir, model_type=model_type)
     model = final_model_results['model']
     baseline_model = final_model_results['baseline']
     ref_elev = final_model_results['ref_elev']
     features = final_model_results['features']
 
-    inspect_model(model, label=f'{sdir} {MODEL_TYPE} {YEARS[0]}-{YEARS[-1]}')
+    if model.base_model != model_type:
+        raise ValueError(f'Expected {model_type} model, got {model.base_model}.')
+    inspect_model(model, label=f'{sdir} {model_type} {YEARS[0]}-{YEARS[-1]}',
+                  model_type=model_type)
 
 
     if model.kernel != 'adaptive':
         raise ValueError("Requires kernel='adaptive'.")
     for m in model.local_models:
-        m.n_jobs = 1
+        m.set_params(n_jobs=1)
     station_metric_coords = np.column_stack((
         model.station_coords,
         model.elevation_alpha * np.asarray(model.station_elevations).reshape(-1),
@@ -314,7 +334,7 @@ def main(sdir):
         elev_p = elevation.values[rs, cs][vb]
 
         # Select the current spatial block lazily.
-        lst_block = open_lst().isel(lat=rs, lon=cs)
+        lst_block = open_lst_day().isel(lat=rs, lon=cs)
 
         # Find the local row/column indices of valid pixels.
         row_idx, col_idx = np.nonzero(vb)
@@ -380,4 +400,4 @@ def main(sdir):
 
 #%%
 if __name__ == '__main__':
-    main(sdir='elev_weighted')
+    main(sdir='elev_weighted', model_type=MODEL_TYPE)

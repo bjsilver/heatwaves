@@ -2,7 +2,7 @@
 import pandas as pd
 import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
-from constants import AREA_BBOX, STORAGE_DIR, AMAZON_BASIN_BUFFER_KM, FIGDIR
+from constants import AREA_BBOX, STORAGE_DIR, AMAZON_BASIN_BUFFER_KM, FIGDIR, ZZ_ORIGINAL_RES
 import geopandas as gpd
 import cartopy.feature as cfeature
 import matplotlib.ticker as mticker
@@ -15,6 +15,7 @@ from datetime import datetime
 from inmet_data import load_inmet_data
 from isd_download import get_isd_tmax, load_isd_amazon_metadata
 import pickle as pkl
+from pyproj import Transformer
 
 
 ELEVATION_PATH = STORAGE_DIR + 'elevation/'
@@ -93,56 +94,81 @@ def plot_stations(meta, crs):
 
 
 
-def find_overlapping_stations(meta, inmet, isd, buffer_km=1):
-    buffered_stations = meta.loc[meta.data_source == 'INMET'].geometry.buffer(buffer_km*1000)  # buffer of 1 km
-
+def find_overlapping_stations(meta, inmet, isd, buffer_deg=ZZ_ORIGINAL_RES):  # buffer in degrees, approx 1 km
+    meta_latlon = meta.to_crs('EPSG:4326')
+    buffered_stations = meta_latlon.loc[meta_latlon.data_source == 'INMET'].geometry.buffer(buffer_deg) 
     pairs = []
-    for i, station in meta.loc[meta.data_source == 'ISD'].iterrows():
-        # Check if the ISD station intersects with any of the buffered INMET stations
-        if buffered_stations.intersects(station.geometry).any():
-            print(f"ISD station {station['station_id']} is within 1 km of an INMET station.")
-            buffered_stations.intersects(station.geometry).any()
-            inmet_id = meta.loc[meta.data_source == 'INMET'].loc[buffered_stations.intersects(station.geometry), 'station_id'].item()
-            pairs.append((inmet_id, station['station_id']))
-    print(f"Found {len(pairs)} overlapping station pairs.")
-
-    stations_to_drop = []
-    for pair in pairs:
-        inmet_id, isd_id = pair
-        inmet_sr = inmet[inmet_id]
-
+    for isd_id, station in meta_latlon.loc[meta_latlon.data_source == 'ISD'].iterrows():
 
         if isd_id not in isd.columns:
             print(f"ISD station {isd_id} not found in ISD data.")
             continue
-        isd_sr = isd[isd_id]
+        # Check if the ISD station intersects with any of the buffered INMET stations
+        if buffered_stations.intersects(station.geometry).any():
+            print(f"ISD station {isd_id} is within 1 km of an INMET station.")
+            buffered_stations.intersects(station.geometry).any()
+            inmet_id = meta_latlon.loc[meta_latlon.data_source == 'INMET'].loc[buffered_stations.intersects(station.geometry)].index[0]
+            
+            if inmet_id not in inmet.columns:
+                print(f"INMET station {inmet_id} not found in INMET data.")
+                continue
+            pairs.append((inmet_id, isd_id))
+    print(f"Found {len(pairs)} overlapping station pairs.")
+            
 
-        if inmet_sr.isna().sum() < isd_sr.isna().sum():
-            stations_to_drop.append(isd_id)
-        else:
-            stations_to_drop.append(inmet_id)
+    return pairs
 
-    return stations_to_drop
+def average_pairs_together(df, pairs, meta, az_crs):
 
+    new_meta = meta.copy()
+    new_df = df.copy()
+
+    az_to_latlon_trans = Transformer.from_crs(az_crs, 'EPSG:4326')
+
+    
+    for pair in pairs:
+        print(pair)
+        inmet_id, isd_id = pair
+        new_station_id = f'{inmet_id}_{isd_id}'
+        mean_geom  = meta.loc[[inmet_id, isd_id]].geometry.unary_union.centroid
+        new_row = pd.Series(index=meta.columns, name=new_station_id, dtype=object)
+        # convert mean_geom to lat lon
+        new_row['lat'], new_row['lon'] = az_to_latlon_trans.transform(mean_geom.x, mean_geom.y)
+        new_row['data_source'] = 'INMET+ISD'
+        new_row['geometry'] = mean_geom
+        new_meta = pd.concat([new_meta, new_row.to_frame().T], axis=0)
+        new_df[new_station_id] = df[[inmet_id, isd_id]].mean(axis=1)
+        if inmet_id in new_df.columns:
+            new_df = new_df.drop(columns=[inmet_id])
+        if isd_id in new_df.columns:
+            new_df = new_df.drop(columns=[isd_id])
+        if inmet_id in new_meta.index:
+            new_meta = new_meta.drop(index=[inmet_id])
+        if isd_id in new_meta.index:
+            new_meta = new_meta.drop(index=[isd_id])
+
+
+    return new_df, new_meta
+#%%
 
 def harmonise_data(inmet, isd, inmet_meta, isd_meta):
     
     meta = pd.concat([inmet_meta[['station_id', 'lat', 'lon', 'data_source']], 
                     isd_meta[['station_id', 'lat', 'lon', 'data_source']]], axis=0)
-    meta = gpd.GeoDataFrame(meta, geometry=gpd.points_from_xy(meta['lon'], meta['lat']), crs='EPSG:4326')
+    meta_latlon = gpd.GeoDataFrame(meta, geometry=gpd.points_from_xy(meta['lon'], meta['lat']), crs='EPSG:4326')
     # clip to buffer
-    meta = meta[meta.geometry.within(AMAZON_BASIN['vector'].geometry.iloc[0])]
-    crs = define_local_azimuthal_projection(recalculate=True, gdf=meta)
+    meta_latlon = meta_latlon[meta_latlon.geometry.within(AMAZON_BASIN['vector'].geometry.iloc[0])]
+    az_crs = define_local_azimuthal_projection(recalculate=True, gdf=meta_latlon)
 
-    meta = meta.to_crs(crs)
-    stations_to_drop = find_overlapping_stations(meta, inmet, isd, buffer_km=1)
+    meta = meta_latlon.to_crs(az_crs)
+    meta = meta.set_index('station_id')
+    
 
     df = pd.concat([inmet, isd], axis=1)
-    keep_stations = meta['station_id'].unique()
-    keep_stations = [s for s in keep_stations if s in df.columns]
-    keep_stations = [s for s in keep_stations if s not in stations_to_drop]
-    df = df[keep_stations]
-    meta = meta[meta['station_id'].isin(keep_stations)]
+    pairs = find_overlapping_stations(meta, inmet, isd)
+
+    # df, meta = average_pairs_together(df, pairs, meta, az_crs)
+
     return df, meta, crs
 
 

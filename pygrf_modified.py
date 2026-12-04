@@ -4,36 +4,11 @@ from sklearn.utils.parallel import Parallel, delayed
 from scipy.spatial import distance
 from sklearn.ensemble import RandomForestRegressor
 from xgboost import XGBRegressor
-from contextlib import contextmanager
-import joblib
 
 try:
     from tqdm.auto import tqdm
 except Exception:  # tqdm is optional; fall back to no progress bar
     tqdm = None
-
-
-@contextmanager
-def joblib_progress_bar(total, desc):
-    if tqdm is None:
-        yield
-        return
-
-    pbar = tqdm(total=total, desc=desc, unit="model")
-
-    class TqdmBatchCompletionCallback(joblib.parallel.BatchCompletionCallBack):
-        def __call__(self, *args, **kwargs):
-            pbar.update(n=self.batch_size)
-            return super().__call__(*args, **kwargs)
-
-    old_callback = joblib.parallel.BatchCompletionCallBack
-    joblib.parallel.BatchCompletionCallBack = TqdmBatchCompletionCallback
-
-    try:
-        yield
-    finally:
-        joblib.parallel.BatchCompletionCallBack = old_callback
-        pbar.close()
 
 
 class PyGRFBuilder:
@@ -526,11 +501,25 @@ class PyGRFBuilder:
             or Parallel(n_jobs=self.n_jobs_models, backend="threading")
         )
 
-        with joblib_progress_bar(
-            total=n_stations,
-            desc=f"Fitting local {self.base_model.upper()} models",
-        ):
-            results = parallel_runner(delayed(fit_local)(i) for i in range(n_stations))
+        if tqdm is None:
+            results = parallel_runner(
+                delayed(fit_local)(i) for i in range(n_stations)
+            )
+        else:
+            with tqdm(
+                total=n_stations,
+                desc=f"Fitting local {self.base_model.upper()} models",
+                unit="model",
+            ) as pbar:
+                def fit_local_with_progress(i):
+                    result = fit_local(i)
+                    pbar.update(1)
+                    return result
+
+                results = parallel_runner(
+                    delayed(fit_local_with_progress)(i)
+                    for i in range(n_stations)
+                )
 
         self.local_models = [r[0] for r in results]
         self.local_observation_indices = [r[1] for r in results]
@@ -586,15 +575,25 @@ class PyGRFBuilder:
         n_stations = len(self.local_models)
         if len(elevations_array) != n_predictions:
             raise ValueError("X and elevations have different numbers of predictions")
+        if len(coords_array) != n_predictions:
+            raise ValueError("X and coords have different numbers of predictions")
+
+        single_location = (
+            n_predictions > 0
+            and np.all(coords_array == coords_array[0])
+            and np.all(elevations_array == elevations_array[0])
+        )
+        distance_coords = coords_array[:1] if single_location else coords_array
+        distance_elevations = elevations_array[:1] if single_location else elevations_array
 
         prediction_xy_distances = distance.cdist(
-            coords_array,
+            distance_coords,
             self.station_coords,
             metric="euclidean"
         )
 
         prediction_z_distances = distance.cdist(
-            elevations_array.reshape(-1, 1),
+            distance_elevations.reshape(-1, 1),
             self.station_elevations.reshape(-1, 1),
             metric="euclidean"
         )
@@ -610,7 +609,7 @@ class PyGRFBuilder:
 
         rows, stations, weights = [], [], []
 
-        for i in range(n_predictions):
+        for i in range(len(prediction_distances)):
 
             distances_i = prediction_distances[i]
 
@@ -639,6 +638,27 @@ class PyGRFBuilder:
                 w = np.ones_like(w)
 
             keep = w > 0
+
+            if single_location:
+                station_indices = station_indices[keep]
+                w = w[keep]
+                order = np.argsort(station_indices, kind="stable")
+                station_indices, w = station_indices[order], w[order]
+                local_predictions = (
+                    parallel
+                    or Parallel(n_jobs=self.n_jobs_models, backend="threading")
+                )(
+                    delayed(self.local_models[s].predict)(X_array)
+                    for s in station_indices
+                )
+                numerator = np.zeros(n_predictions)
+                denominator = 0.0
+                for prediction, weight in zip(local_predictions, w):
+                    numerator += prediction * weight
+                    denominator += weight
+                if denominator == 0:
+                    return np.full(n_predictions, np.nan)
+                return numerator / denominator
 
             rows.append(np.full(keep.sum(), i))
             stations.append(station_indices[keep])

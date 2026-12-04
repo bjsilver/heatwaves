@@ -5,7 +5,7 @@ import json
 import shutil
 import xarray as xr
 import numpy as np
-from constants import LST_DIR, STORAGE_DIR, PERCENTILE_KEYS, HANSEN_DIR, BORDERS_DIR, TMAX_RECHUNKED_PATH, LAT_CHUNK_SIZE, LON_CHUNK_SIZE, COORD_DUMP_PATH
+from constants import LST_DIR, STORAGE_DIR, PERCENTILE_KEYS, HANSEN_DIR, BORDERS_DIR, TMAX_RECHUNKED_PATH, LAT_CHUNK_SIZE, LON_CHUNK_SIZE, COORD_DUMP_PATH, FIGDIR
 from dask.distributed import Client, LocalCluster
 import warnings
 from contextlib import contextmanager
@@ -14,6 +14,10 @@ import geopandas as gpd
 import os
 import pickle
 import itertools
+import matplotlib.pyplot as plt
+import contextily as ctx
+import cartopy.crs as ccrs
+
 
 def lon_to_180(ds):
     ds = ds.copy()
@@ -21,7 +25,30 @@ def lon_to_180(ds):
     ds = ds.sortby('longitude')
     return ds
 
+def _load_canopy_cover_and_loss(era=False, conv_pix=None):
+    if era:
+        ds = xr.open_zarr('/uolstore/Research/b/b0256/Users/earbsi/hansen/era_grid/hansen_regridded.zarr', consolidated=False)
+    else:
 
+        # default hansen
+        ds = xr.open_zarr(os.path.join(HANSEN_DIR, 'hansen_tc_2000_2024_rechunked.zarr'), 
+                        consolidated=False)
+        tree_cover = ds['tree_cover'].astype(np.float32)
+        cc = tree_cover.loc[{'time': slice('2003', '2020')}].rename({'time': 'year'})
+        cc_loss = (tree_cover.isel(time=0) - tree_cover).loc[{'time': slice('2003', '2020')}]
+        cc_loss = cc_loss.rename({'time': 'year'}).astype(np.float32)
+        cc_loss = cc_loss.transpose('year', 'lat', 'lon')
+
+            
+
+        cc.name = 'cc'
+        cc_loss.name = 'cc_loss'
+
+        if conv_pix is not None:
+            # replace with hansen with convolved bisquare filter applied
+            cc = xr.open_zarr(os.path.join(HANSEN_DIR, f'cc_bisquare_filtered_{conv_pix}px.zarr'), 
+                            consolidated=False)['cc']
+    return cc, cc_loss
 
 def add_metadata_to_zarr(
     store_path,
@@ -128,7 +155,7 @@ def local_cluster(n_workers=16, threads_per_worker=1, memory_limit='20GB', proce
 
         
 def get_amazon_basin_mask(buffer_km=None):
-    lst = xr.open_zarr(LST_DIR+'regridded_rechunked.zarr')['LST'][0]
+    lst = xr.open_zarr(LST_DIR+'day/regridded_rechunked.zarr')['LST'][0]
     amazon_basin = gpd.read_file(BORDERS_DIR+'mrb_basins.shp')
     if buffer_km is not None:
         amazon_basin = amazon_basin.to_crs(epsg=3857).buffer(buffer_km * 1000).to_crs(epsg=4326)
@@ -190,3 +217,70 @@ def _check_coords_match(das=[], warn_if_not_exact=True):
                 raise ValueError(f"{dim} coordinates of {da1.name} and {da2.name} do not match.")
             if not np.array_equal(da1[dim].values, da2[dim].values) and warn_if_not_exact:
                 warnings.warn(f"{dim} coordinates of {da1.name} and {da2.name} match but are not exactly equal")
+
+#
+# def arc_of_deforestation_mask():
+#%%
+def get_arc_of_deforestation_mask(recompute=False, plot=False):
+
+    if  recompute and os.path.exists(STORAGE_DIR + 'misc/arc_of_deforestation_mask.nc'):
+
+
+        _, cc_loss = _load_canopy_cover_and_loss()
+        defor = cc_loss[-1]
+        arc = defor.coarsen(lat=32, lon=32).mean().compute() > 30
+        basin = get_amazon_basin_mask(buffer_km=0)['raster']
+        basin = (basin.coarsen(lat=32, lon=32).mean() == 0).compute()
+
+        # buffer the arc pixels by n pixels in each direction
+        arc_buffered = arc.copy()
+        arc_buffered = arc_buffered.rolling(lat=30, lon=30, center=True).mean().compute()
+        arc_buffered = arc_buffered.where(arc_buffered > .05, 0)
+        arc_buffered = arc_buffered.where(basin == 1, 0)
+        arc_buffered = xr.where(arc_buffered > 0, 1, np.nan)
+
+        arc_buffered = arc_buffered.drop_vars(['year', 'time', 'band', 'spatial_ref'])
+
+        arc_buffered.to_netcdf(STORAGE_DIR + 'misc/arc_of_deforestation_mask.nc', mode='w')
+    else:
+        arc_buffered = xr.open_dataarray(STORAGE_DIR + 'misc/arc_of_deforestation_mask.nc')
+    
+    if plot:
+        fig = plt.figure(figsize=(10, 10))
+        ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+        # ensure zero is plotted as transparent
+        arc_buffered.plot(ax=ax, cmap='Reds', alpha=0.5,
+                        add_colorbar=False)
+        ctx.add_basemap(ax, source=ctx.providers.Esri.WorldImagery, crs=ccrs.PlateCarree())
+        ax.set_title('')
+        fig.savefig(FIGDIR + 'arc_of_deforestation_mask.png', dpi=300)
+
+    return arc_buffered
+
+def _add_gridlines(ax, tick_interval, alpha=0.5,
+                   color='white'):
+    minlon, maxlon, minlat, maxlat = ax.get_extent(crs=ccrs.PlateCarree())
+    eps = tick_interval * 1e-9
+    xstart = np.ceil((minlon - eps) / tick_interval) * tick_interval
+    xend = np.floor((maxlon + eps) / tick_interval) * tick_interval
+    ystart = np.ceil((minlat - eps) / tick_interval) * tick_interval
+    yend = np.floor((maxlat + eps) / tick_interval) * tick_interval
+
+    xticks = np.arange(xstart, xend + eps, tick_interval)
+    yticks = np.arange(ystart, yend + eps, tick_interval)
+
+    # ensure ticks stay strictly within the original extent
+    xticks = xticks[(xticks >= minlon - eps) & (xticks <= maxlon + eps)]
+    yticks = yticks[(yticks >= minlat - eps) & (yticks <= maxlat + eps)]
+    ax.set_xticks(xticks, crs=ccrs.PlateCarree())
+    ax.set_yticks(yticks, crs=ccrs.PlateCarree())
+    ax.gridlines(
+        crs=ccrs.PlateCarree(),
+        draw_labels=False,
+        xlocs=xticks,
+        ylocs=yticks,
+        linewidth=0.6,
+        color=color,
+        alpha=alpha,
+        linestyle='--',
+    )

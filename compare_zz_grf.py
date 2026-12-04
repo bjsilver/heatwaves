@@ -7,7 +7,7 @@ from dask.diagnostics import ProgressBar
 import matplotlib.pyplot as plt
 import cartopy.crs as ccrs
 from ufuncs import get_amazon_basin_mask
-from ufuncs_plot import _add_gridlines
+from ufuncs import _add_gridlines
 import contextily as ctx
 from ufuncs import local_cluster
 import numpy as np

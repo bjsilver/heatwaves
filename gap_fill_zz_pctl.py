@@ -10,7 +10,7 @@ import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
 # import lru_cache
 from functools import lru_cache
-from ufuncs_plot import _add_gridlines
+from ufuncs import _add_gridlines
 
 
 SOURCE = 'grf' # or 'zz'

@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import cartopy.crs as ccrs
 import contextily as ctx
 import numpy as np
-from ufuncs_plot import _add_gridlines
+from ufuncs import _add_gridlines
 from dask.diagnostics import ProgressBar
 
 ERA5_PATH = STORAGE_DIR + 'regridded/era5_t2m_p95_2003-2020_regridded.zarr'

@@ -18,6 +18,7 @@ YEARS = range(2003, 2021)  # Years to process
 _WORKER_REGRIDDER = None
 
 
+
 def get_source_grid():
     raster = rxr.open_rasterio(
         LST_DIR+'zhang_zhou_tifs/2003/gf_Day2003_001.tif'
@@ -81,9 +82,13 @@ def get_source_grid():
         raster.close()
 
 
-def open_LST_tif(year, doy, x_coords, y_coords, lons, lats):
-    da = xr.open_dataarray(LST_DIR+f'zhang_zhou_tifs/{year}/gf_Day{year}_{doy:03d}.tif',
-                         engine='rasterio')
+def open_LST_tif(year, doy, x_coords, y_coords, lons, lats,
+                 time_of_day='day'):
+
+    TIME_OF_DAY_DICT = {'day': 'Day', 'night': 'Nit'} 
+    tod_str = TIME_OF_DAY_DICT.get(time_of_day)
+    dapath = LST_DIR+f'zhang_zhou_tifs/{year}/gf_{tod_str}{year}_{doy:03d}.tif'
+    da = xr.open_dataarray(dapath, engine='rasterio')
     da = da.squeeze()
 
     da = da.sel(y=y_coords, x=x_coords)
@@ -129,13 +134,15 @@ def get_worker_regridder(lons, lats):
 
     return _WORKER_REGRIDDER
 
-def regridder_worker(years_doys, x_coords, y_coords, lons, lats):
+def regridder_worker(years_doys, x_coords, y_coords, lons, lats,
+                     time_of_day):
 
     regridder = get_worker_regridder(lons, lats)
 
     das = []
     for year, doy in years_doys:
-        lst = open_LST_tif(year, doy, x_coords, y_coords, lons, lats)
+        lst = open_LST_tif(year, doy, x_coords, y_coords, lons, lats,
+                           time_of_day=time_of_day)
         try:
             lst_regridded = regridder(lst)
             # get the cftime noleap timestamp
@@ -148,7 +155,8 @@ def regridder_worker(years_doys, x_coords, y_coords, lons, lats):
 
     return das
 
-def regrid_year(year, x_coords, y_coords, lons, lats):
+def regrid_year(year, x_coords, y_coords, lons, lats,
+                time_of_day):
     print(f"Regridding year {year}...")
     doys = range(1, 366)
     years_doys = list(itertools.product([year], doys))
@@ -158,7 +166,7 @@ def regrid_year(year, x_coords, y_coords, lons, lats):
 
     # process each chunk in parallel
     results = joblib.Parallel(n_jobs=N_JOBS)(
-        joblib.delayed(regridder_worker)(chunk, x_coords, y_coords, lons, lats)
+        joblib.delayed(regridder_worker)(chunk, x_coords, y_coords, lons, lats, time_of_day)
         for chunk in chunks
     )
     # flatten the list of lists
@@ -174,7 +182,7 @@ def rechunk_zarr(combined):
         rechunked = combined.chunk({'time': 365, 'lat': LAT_CHUNK_SIZE, 'lon': LON_CHUNK_SIZE})
     return rechunked
 
-def write_year_to_zarr(das, year):
+def write_year_to_zarr(das, year, time_of_day):
     print(f"Writing year {year} to zarr...")
     # concatenate along time dimension
     combined = xr.concat(das, dim='time')
@@ -184,15 +192,15 @@ def write_year_to_zarr(das, year):
 
     # write to zarr
     if year == YEARS[0]:
-        rechunked.to_zarr(LST_DIR+'regridded_rechunked.zarr', mode='w')
+        rechunked.to_zarr(LST_DIR+f'{time_of_day}/regridded_rechunked.zarr', mode='w')
     else:
-        rechunked.to_zarr(LST_DIR+'regridded_rechunked.zarr', mode='a', append_dim='time')
+        rechunked.to_zarr(LST_DIR+f'{time_of_day}/regridded_rechunked.zarr', mode='a', append_dim='time')
 
     print(f"Finished writing year {year} to zarr.")
 
 
 
-def main():
+def regrid_rechunk_LST(time_of_day='day'):
     x_coords, y_coords, lons, lats = get_source_grid()
     # initialise the regridder
     regridder = get_regridder(lons, lats)
@@ -200,10 +208,11 @@ def main():
 
     get_regridder(lons, lats)  # Initialize the regridder
     for year in YEARS:
-        results = regrid_year(year, x_coords, y_coords, lons, lats)
-        write_year_to_zarr(results, year)
+        results = regrid_year(year, x_coords, y_coords, lons, lats,
+                              time_of_day)
+        write_year_to_zarr(results, year, time_of_day)
 
 #%%
 if __name__ == "__main__":
-    main()
+    regrid_rechunk_LST(time_of_day='night')
 

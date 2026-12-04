@@ -23,6 +23,8 @@ METEOSTAT_DATA_PATH = STORAGE_DIR + 'meteostat_data/'
 INMET_PATH = STORAGE_DIR + 'INMET/'
 MGWR_DATA_DIR = STORAGE_DIR + 'svcm_data/'
 ISD_DATA_DIR = STORAGE_DIR + 'isd_data/'
+CHIRTS_DIR = STORAGE_DIR + 'chirts/'
+ELEV_DIR = STORAGE_DIR + 'elevation/etopo/'
 
 ### CONSTANTS ###
 LAPSE_RATE = -0.003773 # degrees C per meter, see mgwr_data.py for how this was calculated
@@ -34,7 +36,7 @@ COARSEN_FACTORS = [None, 2, 4, 8, 16, 32]
 ### PROCESSED DATA ###
 TMAX_RECHUNKED_PATH = STORAGE_DIR + 'tmax/rechunked/'
 TMAX_RECHUNKED_FILE = TMAX_RECHUNKED_PATH + 'tmax_rechunked.zarr'
-ELEV_PATH = '/uolstore/Research/b/b0256/Users/earbsi/elevation/orig_resolution_regridded/elevation_regridded.nc'
+ELEV_PATH = '/uolstore/Research/b/b0256/Users/earbsi/heatwaves/elevation/etopo/orig_resolution_regridded/elevation_regridded.zarr'
 GRF_TMAX_PATH = STORAGE_DIR + 'grf_results/predictions/grf_tmax_2003_2020.zarr'
 
 AREA_BBOX = {'westlimit':-82, 'eastlimit':-34.5, 'southlimit':-30, 'northlimit':20}

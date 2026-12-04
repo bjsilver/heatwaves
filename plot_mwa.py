@@ -27,13 +27,15 @@ CARTO_POSITRON["url"] += f"?key={os.environ['CARTO_API_KEY']}"
 
 IND_DIFF_THRESH = 10
 
-top_bins = {'cc': '90-100'}
+IND_VAR_BINS = {**IND_VAR_BINS, 'cc_20px': IND_VAR_BINS['cc']}
+top_bins = {'cc': '90-100', 'cc_20px': '90-100'}
 
 tmax_str = r'$\mathrm{T_{max}}$'
 pretty = {
     'heatwaves_gapfilled': 'gap-filled heatwaves',
     'heatwaves': 'heatwaves',
     'cc': 'canopy cover',
+    'cc_20px': 'canopy cover (20px filtered)',
     'tmax': f'{tmax_str}',
     'tmax_era5': f'{tmax_str} (ERA5)',
     'absthresh_heatwaves': 'absolute threshold heatwaves',
@@ -41,6 +43,7 @@ pretty = {
     'lst': 'LST',
     'tmax_grf': f'{tmax_str} (GRF)',
     'tmax_grf_gam_noelev': f'{tmax_str} (GAM+GRF)',
+    'tmax_grf_elev_weighted': f'{tmax_str} (GRF+elev-weighted)',
     'tmax_grf_gam': f'{tmax_str} (GAM+GRF)',
     'heatwaves_grf_gapfilled': 'gap-filled heatwaves (GRF)',
 }
@@ -49,12 +52,14 @@ units = {
     'heatwaves_gapfilled': 'days/year',
     'heatwaves': 'days/year',
     'cc': '%',
+    'cc_20px': '%',
     'tmax': '°C',
     'tmax_era5': '°C',
     'absthresh_heatwaves': 'days/year',
     'warmest_days': '°C',
     'lst': '°C',
     'tmax_grf': '°C',
+    'tmax_grf_elev_weighted': '°C',
     'tmax_grf_gam_noelev': '°C',
     'tmax_grf_gam': '°C',
     'heatwaves_grf_gapfilled': 'days/year',
@@ -62,8 +67,7 @@ units = {
 
 
 def build_stats_sname(dep_var_name, ind_var_name, aggregation, coarsen_factor=None):
-    if ind_var_name not in {'cc', 'cc_era5'}:
-        raise ValueError(f'Unsupported independent variable: {ind_var_name}')
+
 
     aggregation_part = f'_{aggregation}' if aggregation is not None else ''
     coarsen_part = f'_coarsened{coarsen_factor}' if coarsen_factor is not None else ''
@@ -168,14 +172,10 @@ def load_mwa_results_file_paired(sname, ind_var_name, aggregation):
 
     meta = pd.DataFrame({col: pd.Series(dtype=dtype) for col, dtype in meta_dict.items()})
     ddf = dd.from_delayed(delayed_parts, meta=meta)
-    breakpoint()
     with ProgressBar():
         df = ddf.compute(num_workers=64, memory_limit='2GB')
     df = df.dropna(how='any')
     df = df.set_index([time_dim, 'lat', 'lon'])
-
-    if ind_var_name != 'cc':
-        raise ValueError("MWA plotting supports only ind_var_name='cc'.")
 
     df['ind_diff'] = df['ind_neighbour'] - df['ind_centre']
     df['dep_diff'] = df['dep_centre'] - df['dep_neighbour']
@@ -462,8 +462,7 @@ def plot_binned_results(
     suffix = '' if years is None else f"_years_{min(years)}-{max(years)}"
     rel_suffix = '_relative' if relative else ''
     png_path = f'{sname}{suffix}{rel_suffix}.png'
-    fig.savefig(os.path.join(MWA_FIGDIR, png_path), dpi=400, bbox_inches='tight',
-                facecolor='none')
+    fig.savefig(os.path.join(MWA_FIGDIR, png_path), dpi=400, bbox_inches='tight')
     print(f'Saved figure to {os.path.join(MWA_FIGDIR, png_path)}')
 
 
@@ -562,8 +561,7 @@ def plot_hist_results(
     ax.set_xlabel(f'{pretty[ind_var_name]} loss bin [%]', fontsize=12)
     ax.set_ylabel(f'mean difference in {pretty[dep_var_name]} [{units[dep_var_name]}]', fontsize=12)
     ax.set_title(f'{pretty[dep_var_name]} ({aggregation.replace("_", " ")}) vs {pretty[ind_var_name]} - coarsen_factor: {coarsen_factor}')
-    fig.savefig(os.path.join(MWA_FIGDIR, f'{sname}_hist_{ind_bin}.png'), dpi=400, bbox_inches='tight',
-                facecolor='none')
+    fig.savefig(os.path.join(MWA_FIGDIR, f'{sname}_hist_{ind_bin}.png'), dpi=400, bbox_inches='tight')
     return fig, ax
 
 
@@ -904,7 +902,6 @@ def plot_mwa_results_all(
         ax.errorbar(
             x,
             y,
-            label=label,
             color=colors[i],
             alpha=0.85,
             yerr=yerr,
@@ -966,14 +963,11 @@ def plot_mwa_results_all(
         ax2.set_ylabel('downsampleed resolution (km)', fontsize=12)
 
 
-
-
     os.makedirs(MWA_FIGDIR, exist_ok=True)
     suffix = '' if years is None else f"_years_{min(years)}-{max(years)}"
     rel_suffix = '_relative' if relative else ''
     png_path = f'{sname}_all_coarsen_factors{suffix}{rel_suffix}.png'
-    fig.savefig(os.path.join(MWA_FIGDIR, png_path), dpi=400, bbox_inches='tight',
-                facecolor='none')
+    fig.savefig(os.path.join(MWA_FIGDIR, png_path), dpi=400, bbox_inches='tight')
     print(f'Saved figure to {os.path.join(MWA_FIGDIR, png_path)}')
 
     return fig, ax
@@ -1058,7 +1052,7 @@ def plot_coarsen_effect(paired_dfs, dep_var_name, ind_var_name, aggregation):
 
     fig, ax = plt.subplots(figsize=(8, 5))
 
-    ax.plot(rdf.index, rdf['mean'], marker='o', color='black', label='mean response')
+    ax.plot(rdf.index, rdf['mean'], marker='o', color='black')
     ax.set_xlabel('resolution (km)', fontsize=12)
     ax.set_ylabel(f'mean {pretty[dep_var_name]} response per 10% {pretty[ind_var_name]} loss', fontsize=12)
     ax.grid(axis='y', linestyle='--', alpha=0.7)
@@ -1092,97 +1086,97 @@ def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
         )
 
 
-    # plot_mwa_results_all(
-    #     ind_var_name=ind_var_name,
-    #     dep_var_name=dep_var_name,
-    #     aggregation=aggregation,
-    #     years=years,
-    #     sname=sname,
-    #     dfs=dfs,
-    #     stat='mean',
-    #     area_slice=area_slice,
-    #     plot_resolution_corr=False,
-    #     print_summary=True,
-    #     min_count_per_bin=20,
-    #     relative=False,
-    #     print_stats=True,
-    #     reset_caches=reset_caches,
-    #     figsize = (12,5),
-    #     dpi=300,
+    plot_mwa_results_all(
+        ind_var_name=ind_var_name,
+        dep_var_name=dep_var_name,
+        aggregation=aggregation,
+        years=years,
+        sname=sname,
+        dfs=dfs,
+        stat='mean',
+        area_slice=area_slice,
+        plot_resolution_corr=False,
+        print_summary=True,
+        min_count_per_bin=20,
+        relative=False,
+        print_stats=True,
+        reset_caches=reset_caches,
+        figsize = (12,5),
+        dpi=300,
 
-    # )
-
-
+    )
 
 
-    # plot_binned_results(
-    #     ind_var_name=ind_var_name,
-    #     dep_var_name=dep_var_name,
-    #     aggregation=aggregation,
-    #     years=years,
-    #     stat='mean',
-    #     dfs=dfs,
-    #     sname=sname,
-    #     area_slice=area_slice,
-    #     relative=False,
-    #     print_stats=True,
-    #     coarsen_factor=None
-    # )
 
 
-    # plot_dep_response_vs_ind_diff(
-    #     paired_dfs=paired_dfs,
-    #     sname=sname,
-    #     coarsen_factor=None,
-    #     ind_var_name=ind_var_name,
-    #     dep_var_name=dep_var_name,
-    #     aggregation=aggregation,
-    #     years=years,
-    #     area_slice=area_slice,
-    #     normalize_by_ind_diff=True,
-    #     round_digits=0,
-    # )
+    plot_binned_results(
+        ind_var_name=ind_var_name,
+        dep_var_name=dep_var_name,
+        aggregation=aggregation,
+        years=years,
+        stat='mean',
+        dfs=dfs,
+        sname=sname,
+        area_slice=area_slice,
+        relative=False,
+        print_stats=True,
+        coarsen_factor=None
+    )
 
-    # plot_map_results(
-    #     ind_var_name=ind_var_name,
-    #     dep_var_name=dep_var_name,
-    #     paired_dfs=paired_dfs,
-    #     sname=sname,
-    #     aggregation=aggregation,
-    #     ind_bin=top_bins[ind_var_name],
-    #     show_box=False,
-    #     area_slice=area_slice,
-    # )
 
-    # plot_trend_results(
-    #     ind_var_name=ind_var_name,
-    #     dep_var_name=dep_var_name,
-    #     paired_dfs=paired_dfs,
-    #     sname=sname,
-    #     aggregation=aggregation,
-    #     area_slice=area_slice,
-    #     years=years,
-    #     coarsen_factor=None
-    # )
+    plot_dep_response_vs_ind_diff(
+        paired_dfs=paired_dfs,
+        sname=sname,
+        coarsen_factor=None,
+        ind_var_name=ind_var_name,
+        dep_var_name=dep_var_name,
+        aggregation=aggregation,
+        years=years,
+        area_slice=area_slice,
+        normalize_by_ind_diff=True,
+        round_digits=0,
+    )
+
+    plot_map_results(
+        ind_var_name=ind_var_name,
+        dep_var_name=dep_var_name,
+        paired_dfs=paired_dfs,
+        sname=sname,
+        aggregation=aggregation,
+        ind_bin=top_bins[ind_var_name],
+        show_box=False,
+        area_slice=area_slice,
+    )
+
+    plot_trend_results(
+        ind_var_name=ind_var_name,
+        dep_var_name=dep_var_name,
+        paired_dfs=paired_dfs,
+        sname=sname,
+        aggregation=aggregation,
+        area_slice=area_slice,
+        years=years,
+        coarsen_factor=None
+    )
     
 
-    # plot_hexbin_results(
-    #     ind_var_name=ind_var_name,
-    #     dep_var_name=dep_var_name,
-    #     aggregation=aggregation,
-    #     sname=sname,
-    #     paired_dfs=paired_dfs,
-    #     coarsen_factor=2,
-    #     years=years,
-    #     area_slice=area_slice,
-    #     normalize_by_ind_diff=True,
-    #     gridsize=15,
-    #     cmap='viridis',
-    #     reduce_C_function=np.mean,
-    #     mincnt=75,
-    #     vmin=None,
-    #     vmax=None
-    # )   
+    plot_hexbin_results(
+        ind_var_name=ind_var_name,
+        dep_var_name=dep_var_name,
+        aggregation=aggregation,
+        sname=sname,
+        paired_dfs=paired_dfs,
+        coarsen_factor=2,
+        years=years,
+        area_slice=area_slice,
+        normalize_by_ind_diff=True,
+        gridsize=15,
+        cmap='viridis',
+        reduce_C_function=np.mean,
+        mincnt=75,
+        vmin=None,
+        vmax=None
+    )   
 
     plot_coarsen_effect(
         paired_dfs=paired_dfs,
@@ -1194,7 +1188,7 @@ def make_all_plots(ind_var_name, dep_var_name, aggregation, years=None,
 
 
 make_all_plots(
-    ind_var_name='cc',
+    ind_var_name='cc_20px',
     dep_var_name='lst',
     aggregation='annual_mean',
     years=None,#[2003, 2004, 2005, 2006, 2007],
@@ -1233,7 +1227,7 @@ make_all_plots(
 
 #%%
 
-ind_var_name = 'cc'
+ind_var_name = 'cc_20px'
 dep_var_name = 'lst'
 
 years = None

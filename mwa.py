@@ -15,7 +15,7 @@ from numba import njit
 import pandas as pd
 from dask import delayed
 from numcodecs import Blosc
-
+from ufuncs import _load_canopy_cover_and_loss
 SPATH_SUFFIX = None
 _T0 = time.time()
 
@@ -63,20 +63,7 @@ def _load_elevation(era=False):
     return elev
 
 
-def _load_canopy_cover_and_loss(era=False):
-    if era:
-        ds = xr.open_zarr('/uolstore/Research/b/b0256/Users/earbsi/hansen/era_grid/hansen_regridded.zarr', consolidated=False)
-    else:
-        ds = xr.open_zarr(os.path.join(HANSEN_DIR, 'hansen_tc_2000_2024_rechunked.zarr'), 
-                        consolidated=False)
-    tree_cover = ds['tree_cover'].astype(np.float32)
-    cc = tree_cover.loc[{'time': slice('2003', '2020')}].rename({'time': 'year'})
-    cc_loss = (tree_cover.isel(time=0) - tree_cover).loc[{'time': slice('2003', '2020')}]
-    cc_loss = cc_loss.rename({'time': 'year'}).astype(np.float32)
-    cc_loss = cc_loss.transpose('year', 'lat', 'lon')
-    cc.name = 'cc'
-    cc_loss.name = 'cc_loss'
-    return cc, cc_loss
+
 
 def load_ind_dep_data(ind_var_name, dep_var_name, include_cc_loss=False):
 
@@ -99,11 +86,13 @@ def load_ind_dep_data(ind_var_name, dep_var_name, include_cc_loss=False):
     elif dep_var_name == 'tmax_era5':
         dep_var = load_era5_t2m()
     elif dep_var_name == 'lst':
-        dep_var = xr.open_zarr(LST_DIR+'regridded_rechunked.zarr')['LST'] / 10
+        dep_var = xr.open_zarr(LST_DIR+'day/regridded_rechunked.zarr')['LST'] / 10
     elif dep_var_name == 'tmax_grf':
         dep_var = xr.open_zarr(GRF_TMAX_PATH)['tmax']
-    elif dep_var_name == 'tmax_grf_gam_noelev':
-        dep_var = xr.open_zarr(GRF_RESULTS_DIR+ 'predictions/gam_noelev/grf_tmax_2003_2020.zarr')['tmax']
+    elif dep_var_name == 'tmax_grf_elev_weighted':
+        dep_var = xr.open_zarr(GRF_RESULTS_DIR+ 'predictions/elev_weighted/grf_tmax_2003_2020.zarr')['tmax']
+    elif dep_var_name == 'tmax_xgb_elev_weighted':
+            dep_var = xr.open_zarr(GRF_RESULTS_DIR+ 'predictions/elev_weighted/xgb/grf_tmax_2003_2020.zarr')['tmax']
     elif dep_var_name == 'tmax_grf_gam':
             dep_var = xr.open_zarr(GRF_RESULTS_DIR+ 'predictions/gam/grf_tmax_2003_2020.zarr')['tmax']
 
@@ -113,6 +102,8 @@ def load_ind_dep_data(ind_var_name, dep_var_name, include_cc_loss=False):
 
     if ind_var_name == 'cc':
         ind_var, cc_loss = _load_canopy_cover_and_loss()
+    elif ind_var_name == 'cc_20px':
+        ind_var, cc_loss = _load_canopy_cover_and_loss(conv_pix=20)
 
     elif ind_var_name == 'cc_era5':
         ind_var, cc_loss = _load_canopy_cover_and_loss(era=True)
@@ -877,7 +868,7 @@ def run_mwa(coarsen_factor=None, window_radius=1, dep_var_agg=None, client=None,
 
     # check if parquet output already exists
     agg_name = dep_var_agg if dep_var_agg else "daily"
-    sname = f'{dep_var.name}_{agg_name}_vs_cc'
+    sname = f'{dep_var.name}_{agg_name}_vs_{ind_var_name}'
     if coarsen_factor:
         sname += f'_coarsened{coarsen_factor}'
 
@@ -925,14 +916,14 @@ if __name__ == "__main__":
                         dashboard_address=':5634',
                        suppress_dask_warnings=True, use_dask_dashboard=USE_DASK_DASHBOARD) as client:
 
-        # run_mwa_coarsen_loop(ind_var_name='cc', dep_var_agg='annual_mean',
-        #                      dep_var_name='tmax_grf_gam', client=client, overwrite=False)
+        run_mwa_coarsen_loop(ind_var_name='cc_20px', dep_var_agg='annual_mean',
+                             dep_var_name='lst', client=client, overwrite=False)
 
         # run_mwa_coarsen_loop(ind_var_name='cc', dep_var_agg='annual_mean',
         #                              dep_var_name='lst', client=client, overwrite=False)
 
-        run_mwa(ind_var_name='cc_era5', dep_var_agg='annual_mean', coarsen_factor=None,
-                dep_var_name='tmax_era5', client=client, overwrite=False)
+        # run_mwa(ind_var_name='cc_era5', dep_var_agg='annual_mean', coarsen_factor=None,
+        #         dep_var_name='tmax_era5', client=client, overwrite=False)
 
         # run_mwa_coarsen_loop(ind_var_name='cc', dep_var_agg='annual_sum',
         #                     dep_var_name='heatwaves_grf_gapfilled', client=client, overwrite=False)

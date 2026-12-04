@@ -25,10 +25,13 @@ COLLECTION_ARTICLES_API_URL = f"{COLLECTION_API_URL}/articles"
 #YEARS = [2003, 2004, 2005, 2018, 2019, 2020]
 YEARS = range(2003, 2021)
 
-# Daytime files are the ~71 GB per-year products requested here.
-TIME_OF_DAY = "daytime"
+# Download both products into each year's directory using their original filenames.
+TIMES_OF_DAY = ("daytime", "nighttime")
 
-OUTPUT_DIR = Path("/uolstore/Research/b/b0256/Users/earbsi/heatwaves/zhang_zhou_tifs")
+# Set to False to skip existing files by name and size without reading their contents.
+VERIFY_EXISTING_MD5 = False
+
+OUTPUT_DIR = Path("/uolstore/Research/b/b0256/Users/earbsi/heatwaves/lst/zhang_zhou_tifs")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 CHUNK_SIZE = 1024 * 1024 * 8  # 8 MB
@@ -112,6 +115,11 @@ def is_valid_existing_file(file_path: Path, metadata: dict) -> bool:
     if expected_size is not None and file_path.stat().st_size != expected_size:
         return False
 
+    if not VERIFY_EXISTING_MD5:
+        if expected_size is None:
+            raise ValueError(f"No expected size for existing file {file_path.name}")
+        return True
+
     expected_md5 = metadata.get("computed_md5") or metadata.get("supplied_md5")
     if expected_md5:
         return md5sum(file_path) == expected_md5
@@ -178,31 +186,32 @@ def main() -> None:
     print(f"Found {len(articles)} articles in collection {COLLECTION_ID}")
 
     for year in YEARS:
-        article = find_article_for_year(articles, year, TIME_OF_DAY)
-        title = article["title"]
-        article_year = extract_year_from_title(title)
-        year_dir = safe_year_dir(OUTPUT_DIR, article_year)
-        print(f"\nYear {year}: {title} (article {article['id']})")
+        for time_of_day in TIMES_OF_DAY:
+            article = find_article_for_year(articles, year, time_of_day)
+            title = article["title"]
+            article_year = extract_year_from_title(title)
+            year_dir = safe_year_dir(OUTPUT_DIR, article_year)
+            print(f"\nYear {year}: {title} (article {article['id']})")
 
-        files = list_article_files(session, article["id"])
-        print(f"  {len(files)} files listed")
+            files = list_article_files(session, article["id"])
+            print(f"  {len(files)} files listed")
 
-        for index, file_metadata in enumerate(files, start=1):
-            destination = year_dir / file_metadata["name"]
-            size_gb = file_metadata["size"] / 1024**3
+            for index, file_metadata in enumerate(files, start=1):
+                destination = year_dir / file_metadata["name"]
+                size_gb = file_metadata["size"] / 1024**3
 
-            if is_valid_existing_file(destination, file_metadata):
+                if is_valid_existing_file(destination, file_metadata):
+                    print(
+                        f"  [{index:03d}/{len(files):03d}] Skipping existing {destination.name} "
+                        f"({size_gb:.2f} GB)"
+                    )
+                    continue
+
                 print(
-                    f"  [{index:03d}/{len(files):03d}] Skipping existing {destination.name} "
+                    f"  [{index:03d}/{len(files):03d}] Downloading {destination.name} "
                     f"({size_gb:.2f} GB)"
                 )
-                continue
-
-            print(
-                f"  [{index:03d}/{len(files):03d}] Downloading {destination.name} "
-                f"({size_gb:.2f} GB)"
-            )
-            download_file(session, file_metadata, destination)
+                download_file(session, file_metadata, destination)
 
     print("\nDownload complete.")
 
