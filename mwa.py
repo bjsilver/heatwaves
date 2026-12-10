@@ -755,9 +755,14 @@ def calc_moving_window(ind_var, cc_loss, dep_var, dep_var_name,
 
         _log(f"=== Version {version_idx + 1}/{expected_versions} (shift {shift_pixels}px) for {sname} ===")
         if dep_var_agg is not None:
+            cache_name = f'{dep_var_name}_{dep_var_agg}'
+            if coarsen_factor:
+                cache_name += f'_coarsened{coarsen_factor}'
+            if SPATH_SUFFIX:
+                cache_name += f'_{SPATH_SUFFIX}'
             dep_var_version = _load_or_cache_aggregated_dep(
                 dep_var_version, dep_var_agg, ind_var_version,
-                cache_name=f'{sname}_version{version_idx}', overwrite=overwrite,
+                cache_name=f'{cache_name}_version{version_idx}', overwrite=overwrite,
             )
 
         _log("Running moving window analysis (neighbour map + result gathering)...")

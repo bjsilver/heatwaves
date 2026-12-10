@@ -83,26 +83,26 @@ if __name__ == "__main__":
                         suppress_dask_warnings=False) as client:
 
         # for pixel_bandwidth in [10, 20, 40, 80, 160]:
-        for pixel_bandwidth in [5, 15]:
+        # for pixel_bandwidth in [5, 15]:
 
-            output_path = LST_DIR+f'day/filtered/LST_bisquare_filtered_{pixel_bandwidth}px.zarr'
-            if os.path.exists(output_path):
-                print(f"Output path {output_path} already exists. Skipping.")
-                continue
-            bisquare_filter_zarr(
-                xr.open_zarr(LST_DIR+'day/regridded_rechunked.zarr'),                  
-                var_name='LST', 
-                bandwidth=pixel_bandwidth,
-                output_path=output_path
-                )
+        #     output_path = LST_DIR+f'day/filtered/LST_bisquare_filtered_{pixel_bandwidth}px.zarr'
+        #     if os.path.exists(output_path):
+        #         print(f"Output path {output_path} already exists. Skipping.")
+        #         continue
+        #     bisquare_filter_zarr(
+        #         xr.open_zarr(LST_DIR+'day/regridded_rechunked.zarr'),                  
+        #         var_name='LST', 
+        #         bandwidth=pixel_bandwidth,
+        #         output_path=output_path
+        #         )
 
-        # cc, cc_loss = _load_canopy_cover_and_loss()
-        # bisquare_filter_zarr(
-        #             cc.to_dataset(name='cc'),                  
-        #             var_name='cc', 
-        #             bandwidth=PIXEL_BANDWIDTH,
-        #             output_path=HANSEN_DIR+f'cc_bisquare_filtered_{PIXEL_BANDWIDTH}px.zarr'
-        #             )
+        cc, cc_loss = _load_canopy_cover_and_loss()
+        bisquare_filter_zarr(
+                    cc_loss.to_dataset(name='cc_loss'),                  
+                    var_name='cc_loss', 
+                    bandwidth=PIXEL_BANDWIDTH,
+                    output_path=HANSEN_DIR+f'cc_loss_bisquare_filtered_{PIXEL_BANDWIDTH}px.zarr'
+                    )
 
         # bisquare_filter_zarr(
         #                     cc_loss.to_dataset(name='cc_loss'),                  
